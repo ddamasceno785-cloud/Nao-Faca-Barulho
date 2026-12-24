@@ -1,5 +1,6 @@
 package com.davi.naofacabarulho;
 
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -171,6 +172,313 @@ public final class Logic {
         return tmax > 0.02f && tmin < 0.98f;
     }
 
+
+    // ---------- Navegação do monstro (0.6.2) ----------
+    /**
+     * Correção do bug relatado pelo Davi: jogador parado encostado na
+     * parede (em pé ou agachado) deixava o monstro "bugado" na frente
+     * dele, de braços abertos, sem capturar nem ir embora. Causas:
+     * o alvo era a posição exata do jogador atrás de móvel/parede, onde
+     * a colisão mantém o centro do monstro a ~0,95-1,1 m (captura era
+     * 0,85 m); a rota era recalculada todo frame e alternava entre o
+     * centro do cômodo e o jogador, fazendo ele deslizar em volta do
+     * móvel sem progresso; o detector de "preso" nunca disparava porque
+     * ele se mexia; e a linha de visão zerava o timer de desistir.
+     *
+     * MonsterNav resolve com: rota estável (sem rebuild por frame),
+     * perseguição direta quando o caminho está livre, detecção de
+     * falta de progresso (não só de imobilidade), rota em grade (BFS)
+     * contornando móveis até o ponto alcançável mais perto do alvo,
+     * desvio lateral, e por fim agarrar no canto (jogador parado, ele
+     * vendo/ouvindo, bem perto) ou desistir e voltar a patrulhar.
+     */
+    public static final float MONSTER_RADIUS = 0.34f;
+    /** Raio de captura: braço longo dele; alcançável mesmo no canto. */
+    public static final float MONSTER_CAPTURE_RADIUS = 0.95f;
+    /** Agarrar no canto: só parado, perto e depois de tentar contornar. */
+    public static final float MONSTER_GRAB_RADIUS = 1.50f;
+
+    public enum NavEvent { NONE, ARRIVED, ABANDONED, GRAB }
+
+    public static final class NavResult {
+        public float x, z, dirX, dirZ, actualSpeed;
+        public boolean moving;
+        public NavEvent event = NavEvent.NONE;
+    }
+
+    /** Ponto livre para um círculo de raio r (fora de toda colisão)? */
+    public static boolean pointFree(float x, float z, float r, List<Box> walls) {
+        for (Box b : walls) if (b.contains(x, z, r)) return false;
+        return true;
+    }
+
+    /**
+     * Segmento livre para um círculo de raio r (caixas expandidas).
+     * Caixas que já contêm uma das pontas são ignoradas: quem está
+     * encostado pode sair, igual ao moveCircle.
+     */
+    public static boolean segmentClearRadius(float x1, float z1,
+                                             float x2, float z2,
+                                             float r, List<Box> walls) {
+        for (Box b : walls) {
+            if (b.contains(x1, z1, r) || b.contains(x2, z2, r)) continue;
+            Box e = new Box(b.minX - r, b.maxX + r, b.minZ - r, b.maxZ + r);
+            if (segmentIntersectsBox(x1, z1, x2, z2, e)) return false;
+        }
+        return true;
+    }
+
+    /**
+     * Rota em grade (BFS, célula de 0,35 m) contornando móveis/paredes
+     * até o alvo ou, se o alvo está num bolso inalcançável (jogador
+     * encostado atrás do sofá), até a célula livre mais perto dele.
+     * Retorna waypoints simplificados (só mudanças de direção).
+     */
+    public static List<float[]> gridPath(float sx, float sz, float tx, float tz,
+                                         float radius, List<Box> walls,
+                                         float minX, float maxX,
+                                         float minZ, float maxZ) {
+        final float cell = 0.35f;
+        int w = Math.max(1, (int) Math.ceil((maxX - minX) / cell));
+        int h = Math.max(1, (int) Math.ceil((maxZ - minZ) / cell));
+        boolean[] free = new boolean[w * h];
+        for (int j = 0; j < h; j++) {
+            for (int i = 0; i < w; i++) {
+                float cx = minX + (i + 0.5f) * cell;
+                float cz = minZ + (j + 0.5f) * cell;
+                free[j * w + i] = pointFree(cx, cz, radius, walls);
+            }
+        }
+        int start = nearestFreeCell(sx, sz, free, w, h, minX, minZ, cell);
+        int goal = nearestFreeCell(tx, tz, free, w, h, minX, minZ, cell);
+        List<float[]> out = new ArrayList<>();
+        if (start < 0 || goal < 0) return out;
+        int[] parent = new int[w * h];
+        java.util.Arrays.fill(parent, -2);
+        ArrayDeque<Integer> queue = new ArrayDeque<>();
+        parent[start] = -1;
+        queue.add(start);
+        final int[][] dirs = {{1,0},{-1,0},{0,1},{0,-1},{1,1},{1,-1},{-1,1},{-1,-1}};
+        while (!queue.isEmpty()) {
+            int cur = queue.poll();
+            if (cur == goal) break;
+            int ci = cur % w, cj = cur / w;
+            for (int[] d : dirs) {
+                int ni = ci + d[0], nj = cj + d[1];
+                if (ni < 0 || nj < 0 || ni >= w || nj >= h) continue;
+                int n = nj * w + ni;
+                if (!free[n] || parent[n] != -2) continue;
+                // Diagonal não corta quina de móvel/parede.
+                if (d[0] != 0 && d[1] != 0
+                        && (!free[cj * w + ni] || !free[nj * w + ci])) continue;
+                parent[n] = cur;
+                queue.add(n);
+            }
+        }
+        if (parent[goal] == -2) return out;
+        List<Integer> cells = new ArrayList<>();
+        for (int c = goal; c != -1; c = parent[c]) cells.add(c);
+        Collections.reverse(cells);
+        int prevDi = 99, prevDj = 99;
+        for (int k = 1; k < cells.size(); k++) {
+            int a = cells.get(k - 1), b = cells.get(k);
+            int di = (b % w) - (a % w), dj = (b / w) - (a / w);
+            boolean last = k == cells.size() - 1;
+            if (last || di != prevDi || dj != prevDj) {
+                float cx = minX + ((b % w) + 0.5f) * cell;
+                float cz = minZ + ((b / w) + 0.5f) * cell;
+                if (out.isEmpty()
+                        || Math.hypot(cx - out.get(out.size() - 1)[0],
+                                      cz - out.get(out.size() - 1)[1]) > 0.1) {
+                    out.add(new float[]{cx, cz});
+                }
+            }
+            prevDi = di; prevDj = dj;
+        }
+        // Fecha no alvo exato quando ele é alcançável de verdade.
+        float[] lastPt = out.isEmpty() ? new float[]{sx, sz} : out.get(out.size() - 1);
+        if (pointFree(tx, tz, radius, walls)
+                && segmentClearRadius(lastPt[0], lastPt[1], tx, tz,
+                        radius * 0.85f, walls)) {
+            out.add(new float[]{tx, tz});
+        }
+        return out;
+    }
+
+    private static int nearestFreeCell(float x, float z, boolean[] free,
+                                       int w, int h, float minX, float minZ,
+                                       float cell) {
+        int best = -1;
+        double bestD = Double.MAX_VALUE;
+        for (int j = 0; j < h; j++) {
+            for (int i = 0; i < w; i++) {
+                if (!free[j * w + i]) continue;
+                float cx = minX + (i + 0.5f) * cell;
+                float cz = minZ + (j + 0.5f) * cell;
+                double d = Math.hypot(cx - x, cz - z);
+                if (d < bestD) { bestD = d; best = j * w + i; }
+            }
+        }
+        return best;
+    }
+
+    /** Estado de navegação do monstro: rota, progresso e recuperação. */
+    public static final class MonsterNav {
+        private final ArrayDeque<float[]> path = new ArrayDeque<>();
+        private float targetX, targetZ;
+        private boolean hasTarget;
+        private double bestDist = Double.MAX_VALUE;
+        private double noProgress, stuckTime;
+        private int recoveryStage; // 0 rota normal, 1 grade, 2 desvio
+        private float detourX, detourZ;
+        private double detourTime;
+        private double cooldown; // depois de desistir, não recomeça já
+        public int recoveries;   // quantas recuperações já fez (teste/log)
+
+        public void setRoute(List<float[]> route, float tx, float tz,
+                             float x, float z) {
+            path.clear();
+            if (route != null) path.addAll(route);
+            targetX = tx; targetZ = tz; hasTarget = true;
+            bestDist = Math.hypot(tx - x, tz - z);
+            noProgress = 0; stuckTime = 0; recoveryStage = 0;
+            detourTime = 0;
+        }
+
+        public void clear() {
+            path.clear(); hasTarget = false; detourTime = 0;
+            noProgress = 0; stuckTime = 0; recoveryStage = 0;
+        }
+
+        public boolean isEmpty() { return path.isEmpty() && detourTime <= 0; }
+        public boolean hasTarget() { return hasTarget; }
+        public float targetX() { return targetX; }
+        public float targetZ() { return targetZ; }
+        public double cooldownLeft() { return Math.max(0, cooldown); }
+        public double noProgressSeconds() { return noProgress; }
+
+        /**
+         * Um passo de movimento. canGrab = perseguindo, vendo/ouvindo,
+         * jogador parado e não escondido seguro: aí, se contornar não
+         * resolver e ele estiver bem perto, agarra no canto em vez de
+         * ficar bugado; sem canGrab, desiste (ABANDONED).
+         */
+        public NavResult step(double dt, float x, float z, float speed,
+                              List<Box> walls, float minX, float maxX,
+                              float minZ, float maxZ, boolean canGrab) {
+            NavResult r = new NavResult();
+            r.x = x; r.z = z;
+            cooldown = Math.max(0, cooldown - dt);
+            if (!hasTarget || dt <= 0) return r;
+            float distTarget = (float) Math.hypot(targetX - x, targetZ - z);
+            if (distTarget < 0.32f) {
+                clear();
+                r.event = NavEvent.ARRIVED;
+                return r;
+            }
+            // Caminho direto livre: vai reto, sem waypoint de cômodo.
+            float[] wp;
+            if (detourTime > 0) {
+                detourTime -= dt;
+                wp = new float[]{detourX, detourZ};
+                if (Math.hypot(detourX - x, detourZ - z) < 0.38f) {
+                    detourTime = 0;
+                    wp = null;
+                }
+            } else if (segmentClearRadius(x, z, targetX, targetZ,
+                    MONSTER_RADIUS * 0.85f, walls)) {
+                path.clear();
+                wp = new float[]{targetX, targetZ};
+            } else {
+                wp = path.peek();
+                while (wp != null
+                        && Math.hypot(wp[0] - x, wp[1] - z) < 0.38f) {
+                    path.poll();
+                    wp = path.peek();
+                }
+            }
+            if (wp == null) {
+                // Rota acabou longe do alvo: recupera já (grade/desvio/
+                // agarrar/desistir), nunca fica parado olhando.
+                return recover(r, x, z, walls, minX, maxX, minZ, maxZ,
+                        canGrab, distTarget);
+            }
+            float dx = wp[0] - x, dz = wp[1] - z;
+            float d = (float) Math.hypot(dx, dz);
+            if (d < 1e-4f) return r;
+            r.dirX = dx / d; r.dirZ = dz / d;
+            float[] np = moveCircle(x, z, r.dirX * speed * (float) dt,
+                    r.dirZ * speed * (float) dt, MONSTER_RADIUS, walls);
+            double moved = Math.hypot(np[0] - x, np[1] - z);
+            r.x = np[0]; r.z = np[1];
+            r.actualSpeed = (float) (moved / dt);
+            r.moving = moved > dt * 0.30;
+            if (moved < speed * dt * 0.25) stuckTime += dt;
+            else stuckTime = Math.max(0, stuckTime - dt * 2);
+            double newDist = Math.hypot(targetX - r.x, targetZ - r.z);
+            if (newDist < bestDist - 0.12) {
+                bestDist = newDist;
+                noProgress = 0;
+            } else {
+                noProgress += dt;
+            }
+            if (stuckTime >= 0.55 || noProgress >= 1.25) {
+                return recover(r, r.x, r.z, walls, minX, maxX, minZ, maxZ,
+                        canGrab, (float) newDist);
+            }
+            return r;
+        }
+
+        private NavResult recover(NavResult r, float x, float z,
+                                  List<Box> walls, float minX, float maxX,
+                                  float minZ, float maxZ, boolean canGrab,
+                                  float distTarget) {
+            recoveries++;
+            stuckTime = 0; noProgress = 0;
+            bestDist = distTarget;
+            if (recoveryStage == 0) {
+                recoveryStage = 1;
+                List<float[]> grid = gridPath(x, z, targetX, targetZ,
+                        MONSTER_RADIUS * 0.94f, walls,
+                        minX, maxX, minZ, maxZ);
+                if (!grid.isEmpty()) {
+                    path.clear();
+                    path.addAll(grid);
+                    detourTime = 0;
+                    return r;
+                }
+                // Sem rota em grade: cai direto pro desvio lateral.
+            }
+            if (recoveryStage == 1) {
+                recoveryStage = 2;
+                float dx = targetX - x, dz = targetZ - z;
+                float d = Math.max(0.001f, (float) Math.hypot(dx, dz));
+                float px = -dz / d, pz = dx / d; // perpendicular
+                float bestScore = -1e9f;
+                float bx = x, bz = z;
+                for (int side = -1; side <= 1; side += 2) {
+                    float cx = x + px * 1.35f * side;
+                    float cz = z + pz * 1.35f * side;
+                    float score = 0;
+                    if (pointFree(cx, cz, MONSTER_RADIUS, walls)) score += 3;
+                    if (segmentClearRadius(x, z, cx, cz,
+                            MONSTER_RADIUS * 0.85f, walls)) score += 2;
+                    score -= (float) Math.hypot(targetX - cx, targetZ - cz) * 0.1f;
+                    if (score > bestScore) { bestScore = score; bx = cx; bz = cz; }
+                }
+                detourX = bx; detourZ = bz; detourTime = 1.4;
+                path.clear();
+                return r;
+            }
+            // Contornar não resolveu: agarra no canto ou desiste.
+            clear();
+            cooldown = 2.5;
+            r.event = canGrab && distTarget <= MONSTER_GRAB_RADIUS
+                    ? NavEvent.GRAB : NavEvent.ABANDONED;
+            return r;
+        }
+    }
+
     // ---------- Controles ----------
     /**
      * Arrastar na tela -> rotação da câmera (padrão FPS mobile, SEM inverter).
@@ -207,43 +515,388 @@ public final class Logic {
     }
 
 
-    // ---------- Dificuldade / opções ----------
-    public enum Difficulty { FACIL, NORMAL, PESADELO }
+    // ---------- Dificuldade / opções (0.6.0: reforma do Davi) ----------
+    /**
+     * Quatro dificuldades: FÁCIL (aprender: setinha sempre, ele surdo e
+     * lento, casa clara), MÉDIO (setinha de vez em quando, ele normal,
+     * partes escuras), DIFÍCIL (breu total, ele ouve muito bem e corre
+     * muito, sem orientação nenhuma) e PESADELO (lanterna 2x, velocidade
+     * absurda, ouve até andando, 7 missões, casa assombrada).
+     * Mesmo no Pesadelo dá pra zerar: esconderijo sem ser visto entrar
+     * continua seguro, agachar continua silencioso e ele perde o rastro.
+     */
+    public enum Difficulty { FACIL, MEDIO, DIFICIL, PESADELO }
 
-    /** Quantas tarefas mudando no meio cada dificuldade pede. */
+    public static String difficultyName(Difficulty d) {
+        switch (d) {
+            case FACIL: return "Fácil";
+            case MEDIO: return "Médio";
+            case DIFICIL: return "Difícil";
+            default: return "Pesadelo";
+        }
+    }
+
+    /** Descrição curta de cada dificuldade (Configurações). */
+    public static String difficultyDescription(Difficulty d) {
+        switch (d) {
+            case FACIL:
+                return "Pra aprender: setinha sempre mostrando o caminho, "
+                        + "ele super surdo e lento, casa clara. 3 missões.";
+            case MEDIO:
+                return "Setinha só de vez em quando, ele normal, "
+                        + "algumas partes escuras. 4 missões.";
+            case DIFICIL:
+                return "Breu total, ele ouve muito bem e corre muito. "
+                        + "Sem setinha, sem luzinha. 5 missões.";
+            default:
+                return "Lanterna gasta 2x mais rápido, ele absurdo de "
+                        + "rápido e ouve até você andando. 7 missões, "
+                        + "espíritos, jumpscares e alucinações.";
+        }
+    }
+
+    /**
+     * Migração da preferência antiga (0=Fácil, 1=Normal, 2=Pesadelo)
+     * para a nova escala (0=Fácil, 1=Médio, 2=Difícil, 3=Pesadelo).
+     * Normal vira Médio e Pesadelo continua Pesadelo — nunca cai no
+     * Difícil novo por acidente.
+     */
+    public static int migrateDifficultyPref(int saved, boolean alreadyMigrated) {
+        if (alreadyMigrated) return (int) clamp(saved, 0, 3);
+        switch (saved) {
+            case 0: return 0; // Fácil continua Fácil
+            case 2: return 3; // Pesadelo antigo continua Pesadelo
+            default: return 1; // Normal (e qualquer lixo) vira Médio
+        }
+    }
+
+    public static Difficulty difficultyFromPref(int pref) {
+        switch ((int) clamp(pref, 0, 3)) {
+            case 0: return Difficulty.FACIL;
+            case 2: return Difficulty.DIFICIL;
+            case 3: return Difficulty.PESADELO;
+            default: return Difficulty.MEDIO;
+        }
+    }
+
+    /** Quantas missões mudando no meio cada dificuldade pede. */
     public static int tasksForDifficulty(Difficulty d) {
         switch (d) {
             case FACIL: return 3;
-            case PESADELO: return 5;
+            case DIFICIL: return 5;
+            case PESADELO: return 7;
             default: return 4;
         }
     }
 
-    /** Multiplicador de velocidade da entidade. */
-    public static double monsterSpeedFactor(Difficulty d) {
+    // Velocidades absolutas (m/s). Jogador: agachado 1.12, andando
+    // 2.35, correndo 3.9 (ver playerSpeed).
+    /** Velocidade do monstro perseguindo, por dificuldade. */
+    public static float monsterChaseSpeed(Difficulty d) {
         switch (d) {
-            case FACIL: return 0.82;
-            case PESADELO: return 1.18;
-            default: return 1.0;
+            case FACIL: return 1.55f;    // bem mais lento que andar
+            case DIFICIL: return 3.55f;  // muito mais que andar, quase correndo
+            case PESADELO: return 4.25f; // absurda: mais que correr em linha reta
+            default: return 2.85f;       // Médio: o de sempre
         }
     }
 
-    /** Multiplicador do ouvido da entidade (sussurro/loud mais faceis). */
+    /** Velocidade do monstro investigando um barulho. */
+    public static float monsterInvestigateSpeed(Difficulty d) {
+        switch (d) {
+            case FACIL: return 1.10f;
+            case DIFICIL: return 2.50f;
+            case PESADELO: return 3.00f;
+            default: return 1.90f;
+        }
+    }
+
+    /** Velocidade do monstro patrulhando a casa. */
+    public static float monsterPatrolSpeed(Difficulty d) {
+        switch (d) {
+            case FACIL: return 0.80f;
+            case DIFICIL: return 1.60f;
+            case PESADELO: return 2.00f;
+            default: return 1.25f;
+        }
+    }
+
+    /** Multiplicador de velocidade (compatibilidade/relatório). */
+    public static double monsterSpeedFactor(Difficulty d) {
+        return monsterChaseSpeed(d) / monsterChaseSpeed(Difficulty.MEDIO);
+    }
+
+    /**
+     * Quanto tempo sem ver/ouvir até ele desistir da perseguição.
+     * No Pesadelo ele é absurdo de rápido, mas perde o rastro mais
+     * cedo: curva + esconderijo + silêncio continuam salvando.
+     */
+    public static double monsterLoseTrailSeconds(Difficulty d) {
+        switch (d) {
+            case FACIL: return 3.5;
+            case DIFICIL: return 6.0;
+            case PESADELO: return 4.5;
+            default: return 6.0;
+        }
+    }
+
+    /**
+     * Multiplicador do ouvido da entidade sobre a sensibilidade do
+     * jogador (limiares de classify dividem por isto). Fácil é super
+     * surdo: só barulho muito alto passa. Difícil/Pesadelo ouvem
+     * sussurro fraco. Valores com sensibilidade do jogador = 1:
+     * sussurro a partir de ~22 / 10 / 6,5 / 5,3 dB relativos e
+     * barulho alto a partir de ~44 / 20 / 12,9 / 10,5 dB.
+     */
     public static double monsterHearingFactor(Difficulty d) {
         switch (d) {
-            case FACIL: return 0.8;
-            case PESADELO: return 1.25;
+            case FACIL: return 0.45;
+            case DIFICIL: return 1.55;
+            case PESADELO: return 1.90;
             default: return 1.0;
         }
     }
 
-    /** Escuridao ambiente (0 = breu, 1 = claro). Pesadelo e mais escuro. */
+    /** De quantos metros ele percebe um sussurro sustentado. */
+    public static double whisperHearRange(Difficulty d) {
+        switch (d) {
+            case FACIL: return 5;
+            case DIFICIL: return 24;
+            case PESADELO: return 30;
+            default: return 16;
+        }
+    }
+
+    /** De quantos metros um barulho alto entrega você (caçada). */
+    public static double loudHearRange(Difficulty d) {
+        switch (d) {
+            case FACIL: return 8;   // super surdo: só muito alto E de perto
+            case DIFICIL: return 40;
+            case PESADELO: return 50;
+            default: return 30;
+        }
+    }
+
+    /** Segundos de sussurro sustentado até ele investigar. */
+    public static double whisperSustainSeconds(Difficulty d) {
+        switch (d) {
+            case FACIL: return 1.6;
+            case DIFICIL: return 0.35;
+            case PESADELO: return 0.25;
+            default: return 0.7;
+        }
+    }
+
+    /** Segundos de barulho alto sustentado até ele caçar. */
+    public static double loudSustainSeconds(Difficulty d) {
+        switch (d) {
+            case FACIL: return 0.35;
+            case DIFICIL: return 0.06;
+            case PESADELO: return 0.05;
+            default: return 0.12;
+        }
+    }
+
+    /**
+     * Ele ouve seus PASSOS (postura), mesmo com microfone real?
+     * 0 = não ouve, 1 = investiga, 2 = caça. Agachado é silencioso
+     * em todas — no Pesadelo é o único jeito seguro de andar.
+     */
+    public static int stepHearingLevel(Difficulty d, boolean running,
+                                       boolean crouched, double dist) {
+        if (crouched) return 0;
+        switch (d) {
+            case FACIL:
+                return running && dist < 4 ? 1 : 0;
+            case DIFICIL:
+                if (running) return dist < 16 ? 2 : dist < 24 ? 1 : 0;
+                return dist < 14 ? 1 : 0; // passo normal já entrega
+            case PESADELO:
+                if (running) return dist < 24 ? 2 : 1;
+                return dist < 20 ? 1 : 0; // ouve mesmo você andando
+            default: // MÉDIO: só correr de perto chama atenção
+                return running && dist < 9 ? 1 : 0;
+        }
+    }
+
+    /**
+     * Escuridão ambiente do shader (uDark: lua/ambiente). Fácil não é
+     * escuro; Difícil/Pesadelo continuam breu assustador, mas com um
+     * mínimo de luar (0.6.1, pedido do Davi: dava pra passar, o
+     * problema era enxergar) pra distinguir parede, porta, móvel
+     * grande e o vulto dele de perto no Moto e22.
+     */
     public static double darknessFactor(Difficulty d) {
         switch (d) {
-            case FACIL: return 1.35;
-            case PESADELO: return 0.55;
-            default: return 0.85;
+            case FACIL: return 3.2;
+            case DIFICIL: return 0.62;
+            case PESADELO: return 0.48;
+            default: return 0.95;
         }
+    }
+
+    /** Luz ambiente base (uAmbient): Fácil claro; Difícil/Pesadelo
+     *  escuros, mas acima do mínimo enxergável (0.6.1). */
+    public static double ambientLight(Difficulty d) {
+        switch (d) {
+            case FACIL: return 0.42;
+            case DIFICIL: return 0.028;
+            case PESADELO: return 0.019;
+            default: return 0.035;
+        }
+    }
+
+    /** Piso de ambiente enxergável no breu (silhueta, não casa clara). */
+    public static final double MIN_VISIBLE_AMBIENT = 0.015;
+
+    /**
+     * Brilho das Configurações (0..100, padrão 50 = fator 1.0, o ponto
+     * novo da 0.6.1). Cada tela é uma tela: o jogador ajusta à dele.
+     */
+    public static double brightnessFactor(int pref) {
+        return 0.55 + clamp(pref, 0, 100) * 0.009;
+    }
+
+    /**
+     * Adaptação dos olhos: 0..1 conforme os segundos seguidos no
+     * escuro (lanterna apagada). Sobe devagar (~6s até o máximo) e o
+     * render desfaz rápido quando a luz forte volta.
+     */
+    public static double eyeAdaptation(double secondsInDark) {
+        return smoothstep(0.0, 6.0, secondsInDark);
+    }
+
+    /** Quanto a adaptação levanta o ambiente (só no breu). */
+    public static double eyeAdaptAmbientBoost(Difficulty d) {
+        switch (d) {
+            case DIFICIL: return 0.018;
+            case PESADELO: return 0.014;
+            default: return 0.0;
+        }
+    }
+
+    /**
+     * Intensidade base das luminárias de teto. mode 1 = luminária que
+     * funcionava; mode 0 = quebrada/piscando. Fácil: todas acesas.
+     * Médio: algumas acesas, resto piscando fraco (partes escuras).
+     * Difícil/Pesadelo: apagadas (só um fio de luz piscando raramente,
+     * tratado no render com o valor de flicker).
+     */
+    public static float lampBaseIntensity(Difficulty d, int mode) {
+        switch (d) {
+            case FACIL: return 1.25f;
+            case DIFICIL: return mode == 1 ? 0.14f : 0f;
+            case PESADELO: return mode == 1 ? 0.08f : 0f;
+            default: return mode == 1 ? 0.55f : 0.10f;
+        }
+    }
+
+    /** Força das velas por dificuldade (breu continua enxergável perto). */
+    public static float candleIntensityScale(Difficulty d) {
+        switch (d) {
+            case FACIL: return 1.0f;
+            case DIFICIL: return 1.15f;
+            case PESADELO: return 1.0f;
+            default: return 0.95f;
+        }
+    }
+
+    // ---------- Orientação (setinha + luzinha) por dificuldade ----------
+    /** A setinha do objetivo aparece agora? */
+    public static boolean objectiveArrowVisible(Difficulty d, double timeSec,
+                                                double dist) {
+        switch (d) {
+            case FACIL:
+                return dist > 1.2; // sempre orientando
+            case MEDIO:
+                // Só de vez em quando: 3s a cada 12s, sem distância.
+                return dist > 3.2 && (timeSec % 12.0) < 3.0;
+            default:
+                return false; // Difícil/Pesadelo: não orienta mais
+        }
+    }
+
+    /** A setinha mostra a distância em metros? (só no Fácil) */
+    public static boolean objectiveArrowShowsDistance(Difficulty d) {
+        return d == Difficulty.FACIL;
+    }
+
+    /** Luzinha pulsante NO objeto procurado aparece? */
+    public static boolean objectiveGlowVisible(Difficulty d, double dist) {
+        switch (d) {
+            case FACIL:
+            case MEDIO:
+                return dist < 16;
+            default:
+                return false; // sem orientação nenhuma
+        }
+    }
+
+    // ---------- Lanterna por dificuldade ----------
+    /** Dreno da bateria por segundo (Pesadelo gasta 2x mais rápido). */
+    public static float flashlightDrainPerSecond(Difficulty d) {
+        return d == Difficulty.PESADELO ? 0.84f : 0.42f;
+    }
+
+    /** Segundos de lanterna com a bateria cheia. */
+    public static double flashlightFullSeconds(Difficulty d) {
+        return 100.0 / flashlightDrainPerSecond(d);
+    }
+
+    /**
+     * Bot monstro cego do treino ouvindo o sobrevivente (barulho em dB
+     * relativos: agachado ~3, andando ~9, correndo ~18, voz por cima).
+     * 0 = não ouve, 1 = investiga, 2 = caça. Agachado é seguro sempre.
+     */
+    public static int botNoiseLevel(Difficulty d, double noiseDb, double dist) {
+        switch (d) {
+            case FACIL:
+                if (noiseDb > 30 && dist < 8) return 2;
+                return noiseDb > 20 && dist < 5 ? 1 : 0;
+            case DIFICIL:
+                if (noiseDb >= 17 && dist < 26) return 2;
+                return noiseDb > 6 && dist < 20 ? 1 : 0;
+            case PESADELO:
+                if (noiseDb >= 17 && dist < 30) return 2;
+                return noiseDb > 4 && dist < 24 ? 1 : 0;
+            default:
+                if (noiseDb > 11 && dist < 19) return 2;
+                return noiseDb > 6 && dist < 13 ? 1 : 0;
+        }
+    }
+
+    // ---------- Casa assombrada (só Pesadelo) ----------
+    /** Eventos de assombração (espíritos/jumpscare/alucinação). */
+    public static boolean hauntingEnabled(Difficulty d) {
+        return d == Difficulty.PESADELO;
+    }
+
+    /** Intervalo entre eventos de assombração: controlado, sem bagunça. */
+    public static final double HAUNT_INTERVAL_MIN = 14.0;
+    public static final double HAUNT_INTERVAL_MAX = 26.0;
+    /** Jumpscare do nada no máximo a cada ~70s (justo, não mata). */
+    public static final double HAUNT_JUMPSCARE_MIN_GAP = 70.0;
+
+    public enum HauntEvent {
+        SPIRIT_CROSSING, FAKE_MONSTER, JUMPSCARE, WHISPER_NAME,
+        WALLS_BREATHING, STEPS_BEHIND, NOTE_CHANGES
+    }
+
+    /**
+     * Sorteia o próximo evento de assombração sem repetir o anterior e
+     * sem jumpscare cedo demais depois do último.
+     */
+    public static HauntEvent pickHauntEvent(Random rnd, HauntEvent last,
+                                            double secondsSinceJumpscare) {
+        HauntEvent[] all = HauntEvent.values();
+        for (int tries = 0; tries < 12; tries++) {
+            HauntEvent e = all[rnd.nextInt(all.length)];
+            if (e == last) continue;
+            if (e == HauntEvent.JUMPSCARE
+                    && secondsSinceJumpscare < HAUNT_JUMPSCARE_MIN_GAP) continue;
+            return e;
+        }
+        return HauntEvent.WHISPER_NAME;
     }
 
     // ---------- Agachar / lanterna / esconderijo ----------
@@ -266,11 +919,25 @@ public final class Logic {
      */
     public static double detectionRange(boolean running, boolean crouched,
                                         boolean flashlightOn) {
+        return detectionRange(running, crouched, flashlightOn, Difficulty.MEDIO);
+    }
+
+    /** Idem, por dificuldade: Fácil enxerga menos, Pesadelo enxerga mais
+     *  (mas esconderijo sem ser visto entrar continua seguro sempre). */
+    public static double detectionRange(boolean running, boolean crouched,
+                                        boolean flashlightOn, Difficulty d) {
         double r = 3.2;
         if (running) r += 2.6;
         if (flashlightOn) r += 1.6;
         if (crouched) r -= 1.3;
-        return Math.max(1.1, r);
+        double factor;
+        switch (d) {
+            case FACIL: factor = 0.70; break;
+            case DIFICIL: factor = 1.25; break;
+            case PESADELO: factor = 1.40; break;
+            default: factor = 1.0;
+        }
+        return Math.max(1.1, r * factor);
     }
 
     /**
@@ -338,9 +1005,16 @@ public final class Logic {
     /** Intensidade do círculo da lanterna conforme o ângulo (espelha o
      *  shader): centro forte, borda definida, fora do círculo ~0. */
     public static double flashlightCone(double dot) {
-        double outer = smoothstep(0.845, 0.965, dot);
-        double hotspot = smoothstep(0.968, 0.998, dot);
-        return outer * 0.75 + hotspot * 0.65;
+        // 0.6.1: círculo um pouco maior e mais forte no breu.
+        double outer = smoothstep(0.80, 0.95, dot);
+        double hotspot = smoothstep(0.955, 0.995, dot);
+        return outer * 0.85 + hotspot * 0.70;
+    }
+
+    /** Vazamento suave de luz ao redor do círculo (spill, 0.6.1):
+     *  fora do círculo não é preto absoluto, é penumbra. */
+    public static double flashlightSpill(double dot) {
+        return smoothstep(0.35, 0.85, dot) * 0.16;
     }
 
     public static double smoothstep(double edge0, double edge1, double x) {
@@ -398,6 +1072,32 @@ public final class Logic {
     /** Sobe-e-desce do corpo do monstro ao andar (metros). */
     public static double monsterBob(double phase, boolean moving) {
         return moving ? Math.abs(Math.sin(phase)) * 0.07 : Math.sin(phase * 0.35) * 0.02;
+    }
+
+    /**
+     * Ritmo da animação do monstro (0.6.2): avança pela velocidade real
+     * e nunca congela — mesmo bloqueado ele se mexe (agarrando/farejando),
+     * em vez de ficar na pose estranha de braços abertos do print.
+     */
+    public static double monsterAnimRate(boolean chase, double actualSpeed) {
+        if (actualSpeed <= 0.05) return chase ? 2.6 : 1.4;
+        return clamp(actualSpeed * 2.4, 2.0, 10.5);
+    }
+
+    /**
+     * Inclinação dos braços (0.6.2): perseguindo e andando, alcança
+     * alternando; perseguindo e bloqueado, agarra o ar com os dois
+     * braços se mexendo no tempo; investigando parado, fareja com
+     * braços baixos balançando; patrulhando, balanço leve. Nunca fixa.
+     */
+    public static double monsterArmTilt(boolean chase, boolean investigate,
+                                        boolean moving, double phase,
+                                        double t, int side) {
+        if (chase && moving) return 0.95 + monsterArmSwing(phase, true) * side;
+        if (chase) return 0.78 + Math.sin(t * 7.0 + side * 1.7) * 0.22;
+        if (investigate && !moving) return 0.34 + Math.sin(t * 2.1 + side) * 0.12;
+        if (moving) return 0.28 + monsterArmSwing(phase, false) * side;
+        return 0.28 + Math.sin(t * 1.3 + side) * 0.05;
     }
 
     /** Inclinação de cabeça investigando (farejando o ar). */

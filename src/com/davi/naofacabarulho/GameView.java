@@ -88,7 +88,11 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     public volatile boolean showFps;
     public volatile float objectiveBearingDeg = Float.NaN;
     public volatile float objectiveDist = -1f;
+    public volatile boolean objectiveArrowVisible;
+    public volatile boolean objectiveArrowDistance;
     public volatile int qualityLevel = 2; // 0 Leve, 1 Média, 2 Normal
+    /** Brilho das Configurações (0.6.1): fator aplicado só no gameplay. */
+    public volatile float brightness = 1f;
     public volatile String mpStatus = "";
     public volatile boolean localMonster;
     public volatile boolean spectator;
@@ -105,8 +109,14 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     private final SoundFx sounds;
     private Listener listener;
     private double sensitivity = 1.0;
-    private Logic.Difficulty difficulty = Logic.Difficulty.NORMAL;
+    private Logic.Difficulty difficulty = Logic.Difficulty.MEDIO;
+    /** Dificuldade efetiva: no multiplayer vale o Médio pra todo
+     *  mundo (justo e sincronizado); single/treino usam a escolhida. */
+    private Logic.Difficulty effDiff() {
+        return isMultiplayer() ? Logic.Difficulty.MEDIO : difficulty;
+    }
     private boolean invertCamera, leveQuality, reduceBob;
+    private double darkSeconds; // adaptação dos olhos (0.6.1)
     private boolean qualityAuto = true;
     private NetPlay.Sonar sonar = new NetPlay.Sonar(9, 1.1);
     // ---- multiplayer / treino ----
@@ -159,10 +169,14 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
 
     // ---- monstro ----
     private float mx = House.MONSTER_X, mz = House.MONSTER_Z, mYaw;
-    private final ArrayDeque<float[]> monsterPath = new ArrayDeque<>();
+    private final Logic.MonsterNav monsterNav = new Logic.MonsterNav();
     private float monsterTargetX, monsterTargetZ;
-    private double loseTimer, investigateWait, monsterStuck;
+    private double loseTimer, investigateWait;
     private boolean monsterMoving;
+    // 0.6.2: jogador parado encostado na parede não pode travar o
+    // monstro; tempo parado + desistência temporária evitam o loop.
+    private double playerStillTime, monsterGiveUpTime;
+    private float lastPlayerX = Float.NaN, lastPlayerZ = Float.NaN;
     // Figura distante que some (evento de tensao justo, não mata).
     private float ghostX, ghostZ, ghostYaw;
     private double ghostUntil;
@@ -204,6 +218,14 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     private Logic.SustainedTask sustained;
     private double nextTaskAt, loudSustain, whisperSustain, heardCooldown;
     private double monsterStepTimer, ambientEventTimer = 16, runTime;
+    private double stepHearTimer;
+    // Casa assombrada do Pesadelo (0.6.0): espíritos/alucinações.
+    private double hauntTimer = 18, lastJumpscareAt = -999;
+    private Logic.HauntEvent lastHaunt;
+    private float spiritX, spiritZ, spiritYaw, spiritVx, spiritVz;
+    private double spiritUntil, fakeMonsterUntil, hallucinationUntil;
+    private float fakeMonsterX, fakeMonsterZ, fakeMonsterYaw;
+    private double stepsBehindTimer; private int stepsBehindLeft;
     private boolean endNotified;
 
     private static final class ModelMesh {
@@ -264,6 +286,10 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         leveQuality = qualityLevel == 0;
     }
     public void setShowFps(boolean show) { showFps = show; }
+    /** Brilho 0..100 das Configurações (padrão 50 = fator 1.0). */
+    public void setBrightnessPref(int pref) {
+        brightness = (float) Logic.brightnessFactor(pref);
+    }
     public MicMeter mic() { return mic; }
 
     public synchronized void addLook(float dx, float dy) { lookDx += dx; lookDy += dy; }
@@ -424,7 +450,9 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         eyeSmooth = 1.62f;
         mx = House.MONSTER_X; mz = House.MONSTER_Z;
         monsterMode = MonsterMode.PATROL;
-        monsterPath.clear();
+        monsterNav.clear();
+        playerStillTime = 0; monsterGiveUpTime = 0;
+        lastPlayerX = Float.NaN; lastPlayerZ = Float.NaN;
         timeSec = 0; heardCount = 0; maxRelDb = 0;
         hasKey = false; tasksDone = 0; currentTask = null; sustained = null;
         fuseVisible = false; fuseTaken = false;
@@ -453,13 +481,16 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         taskRnd.setSeed(gameSeed);
         keySpot = House.KEY_SPOTS[Logic.drawSpot(taskRnd, House.KEY_SPOTS.length)];
         fuseSpot = House.FUSE_SPOTS[Logic.drawSpot(taskRnd, House.FUSE_SPOTS.length)];
-        taskQueue = Logic.drawTasks(taskRnd, Logic.tasksForDifficulty(difficulty), micMode);
+        taskQueue = Logic.drawTasks(taskRnd, Logic.tasksForDifficulty(effDiff()), micMode);
         tasksTotal = taskQueue.size();
         taskText = localMonster
                 ? "Capture todos antes que escapem — siga os barulhos"
                 : "Ache a chave e escape pela porta da frente";
         nextTaskAt = 10.0;
         runTime = 0; monsterStepTimer = 0; ambientEventTimer = 15;
+        stepHearTimer = 0; hauntTimer = 18; lastJumpscareAt = -999;
+        lastHaunt = null; spiritUntil = 0; fakeMonsterUntil = 0;
+        hallucinationUntil = 0; stepsBehindLeft = 0; stepsBehindTimer = 0;
         sounds.stopLoops();
         if (localMonster) {
             state = State.PLAYING;
@@ -556,6 +587,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         if (state != State.PLAYING) return;
 
         timeSec += dt;
+        if (scareFlash > 0) scareFlash = Math.max(0f, scareFlash - (float) dt * 1.6f);
         heardCooldown = Math.max(0, heardCooldown - dt);
         applyLook(dt);
         if (crouchQueued) {
@@ -573,13 +605,23 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                 sounds.flashlightClick();
             }
         }
+        // Adaptação dos olhos (0.6.1): no breu de lanterna apagada o
+        // ambiente clareia levemente; luz forte desfaz rápido.
+        if (!flashlightOn && !localMonster
+                && Logic.eyeAdaptAmbientBoost(effDiff()) > 0) {
+            darkSeconds = Math.min(8.0, darkSeconds + dt);
+        } else {
+            darkSeconds = Math.max(0.0, darkSeconds - dt * 3.0);
+        }
         if (flashlightOn && !localMonster) {
-            battery = Math.max(0f, battery - (float) dt * 0.42f); // ~4 min
+            battery = Math.max(0f, battery
+                    - (float) dt * Logic.flashlightDrainPerSecond(effDiff()));
             if (battery <= 0f) flashlightOn = false;
         }
         if (thrownCanT > 0) thrownCanT -= (float) dt;
         updateNoise(dt);
         updateWeather(dt);
+        updateHaunting(dt);
         updatePlayer(dt);
         if (!localMonster || playMode == PlayMode.MP_HOST) updateTasks(dt);
         updateMonster(dt);
@@ -600,7 +642,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         monsterDist = (float) Math.sqrt(dx * dx + dz * dz);
         if (playMode == PlayMode.SINGLE || playMode == PlayMode.TRAIN_SURVIVOR) {
             boolean safeHidden = hidden && Logic.hiddenIsSafe(monsterSawEnter);
-            if (!safeHidden && monsterDist < 0.85f) caught();
+            if (!safeHidden && monsterDist < Logic.MONSTER_CAPTURE_RADIUS) caught();
         }
         sonarCooldownLeft = sonar.cooldownLeft(timeSec);
         // ondas de barulho envelhecem e somem
@@ -645,7 +687,8 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             lightning = 1.0;
             sounds.thunder();
             dollSpot = (dollSpot + 1 + rnd.nextInt(3)) % 4; // a boneca muda de lugar
-            if (monsterMode == MonsterMode.PATROL && rnd.nextFloat() < 0.4f) {
+            if (monsterMode == MonsterMode.PATROL && effDiff() != Logic.Difficulty.FACIL
+                    && rnd.nextFloat() < 0.4f) {
                 sounds.whisperReverse();
             }
         }
@@ -654,7 +697,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     }
 
     private double effectiveSensitivity() {
-        return sensitivity * Logic.monsterHearingFactor(difficulty);
+        return sensitivity * Logic.monsterHearingFactor(effDiff());
     }
 
     /** Barulho que o sobrevivente faz para o monstro cego (dB relativos):
@@ -686,6 +729,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                 double peakRel = mic.peakDb - mic.baselineDb;
                 if (playMode == PlayMode.SINGLE
                         && peakRel > 32.0 / effectiveSensitivity()
+                        && monsterDist < Logic.loudHearRange(difficulty)
                         && heardCooldown <= 0) {
                     heardLoud();
                 }
@@ -701,14 +745,17 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         if (noiseNow == Logic.Noise.LOUD) {
             loudSustain += dt;
             whisperSustain = 0;
-            if (playMode == PlayMode.SINGLE && loudSustain > 0.12
+            if (playMode == PlayMode.SINGLE
+                    && loudSustain > Logic.loudSustainSeconds(difficulty)
+                    && monsterDist < Logic.loudHearRange(difficulty)
                     && heardCooldown <= 0) heardLoud();
         } else if (noiseNow == Logic.Noise.WHISPER
                 && playMode == PlayMode.SINGLE) {
             whisperSustain += dt;
             loudSustain = 0;
-            double hearRange = difficulty == Logic.Difficulty.PESADELO ? 20 : 16;
-            if (whisperSustain > 0.7 && monsterMode == MonsterMode.PATROL
+            double hearRange = Logic.whisperHearRange(difficulty);
+            if (whisperSustain > Logic.whisperSustainSeconds(difficulty)
+                    && monsterMode == MonsterMode.PATROL
                     && currentTask != Logic.TaskType.WHISPER
                     && monsterDist < hearRange) {
                 monsterMode = MonsterMode.INVESTIGATE;
@@ -776,10 +823,28 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                 simNoise = Math.max(simNoise,
                         (float) Logic.simNoiseFor(running, crouched, true));
             }
-            if (playMode == PlayMode.SINGLE && running && monsterDist < 9f
-                    && monsterMode == MonsterMode.PATROL) {
-                monsterMode = MonsterMode.INVESTIGATE;
-                setMonsterTarget(px, pz);
+            // Passos entregam conforme a dificuldade (0.6.0): no
+            // Difícil passo normal já atrai; no Pesadelo ele ouve
+            // você andando — só agachado é silencioso.
+            if (playMode == PlayMode.SINGLE) {
+                stepHearTimer -= dt;
+                int lvl = Logic.stepHearingLevel(difficulty, running,
+                        crouched, monsterDist);
+                if (lvl > 0 && stepHearTimer <= 0 && !hidden) {
+                    stepHearTimer = lvl == 2 ? 2.5 : 1.2;
+                    if (lvl == 2 && monsterMode != MonsterMode.CHASE
+                            && heardCooldown <= 0) {
+                        heardLoud();
+                    } else if (monsterMode == MonsterMode.PATROL
+                            || monsterMode == MonsterMode.INVESTIGATE) {
+                        monsterMode = MonsterMode.INVESTIGATE;
+                        setMonsterTarget(px, pz);
+                        investigateWait = 0;
+                    } else if (monsterMode == MonsterMode.CHASE) {
+                        setMonsterTarget(px, pz);
+                        loseTimer = 0;
+                    }
+                }
             }
         }
     }
@@ -1113,7 +1178,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     // ---- monstro ----
     private void setMonsterTarget(float tx, float tz) {
         monsterTargetX = tx; monsterTargetZ = tz;
-        monsterPath.clear();
+        ArrayDeque<float[]> monsterPath = new ArrayDeque<>();
         int from = House.nearestNode(mx, mz);
         int to = House.nearestNode(tx, tz);
         List<Integer> nodes = House.path(from, to);
@@ -1140,6 +1205,50 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             monsterPath.add(new float[]{6.9f, 15.2f}); // entra por ultimo
         }
         monsterPath.add(new float[]{tx, tz});
+        monsterNav.setRoute(new ArrayList<>(monsterPath), tx, tz, mx, mz);
+    }
+
+    /**
+     * Um passo do monstro (solo e bot do treino) com a navegação da
+     * 0.6.2: sem rebuild de rota por frame, contorno em grade, desvio
+     * lateral e, no canto, agarrar ou desistir — nunca bugado.
+     * canGrab só quando ele sabe onde o jogador está, o jogador está
+     * parado e não está escondido seguro.
+     */
+    private void stepMonster(double dt, float speed, boolean canGrab) {
+        Logic.NavResult r = monsterNav.step(dt, mx, mz, speed,
+                House.COLLISION, House.MIN_X, House.MAX_X,
+                House.MIN_Z, House.YARD_MAX_Z, canGrab);
+        mx = r.x; mz = r.z;
+        monsterMoving = r.moving;
+        if (r.moving && (r.dirX != 0 || r.dirZ != 0)) {
+            mYaw = (float) Math.atan2(-r.dirX, -r.dirZ);
+        }
+        monsterAnimPhase += dt * Logic.monsterAnimRate(
+                monsterMode == MonsterMode.CHASE, r.actualSpeed);
+        if (r.event == Logic.NavEvent.GRAB) {
+            boolean safeHidden = hidden && Logic.hiddenIsSafe(monsterSawEnter);
+            if (!safeHidden && !spectator) caught();
+        } else if (r.event == Logic.NavEvent.ABANDONED) {
+            // Desistiu de verdade: volta a investigar/patrulhar e dá
+            // um respiro antes de perseguir de novo pelo mesmo canto.
+            monsterMode = MonsterMode.INVESTIGATE;
+            investigateWait = 2.6;
+            monsterGiveUpTime = 2.5;
+            loseTimer = 0;
+        }
+    }
+
+    /** Tempo que o jogador está parado (em pé ou agachado, tanto faz). */
+    private void trackPlayerStill(double dt) {
+        if (Float.isNaN(lastPlayerX)
+                || Math.hypot(px - lastPlayerX, pz - lastPlayerZ) > 0.03) {
+            playerStillTime = 0;
+        } else {
+            playerStillTime += dt;
+        }
+        lastPlayerX = px; lastPlayerZ = pz;
+        monsterGiveUpTime = Math.max(0, monsterGiveUpTime - dt);
     }
 
     private static float dist(float x1, float z1, float x2, float z2) {
@@ -1187,19 +1296,29 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             updateBotMonster(dt);
             return;
         }
+        trackPlayerStill(dt);
         float dPlayer = dist(mx, mz, px, pz);
         boolean los = monsterSeesPlayer(dPlayer);
         double detect = Logic.detectionRange(runHeld && !crouched, crouched,
-                flashlightOn && !hidden);
-        if (los && dPlayer < detect && !hidden) {
+                flashlightOn && !hidden, difficulty);
+        // 0.6.2: nada de recalcular a rota todo frame (era o que fazia
+        // ele oscilar em volta do móvel). Só mira de novo se o jogador
+        // saiu do lugar ou a rota acabou; depois de desistir de um
+        // canto, dá um respiro em vez de voltar pro mesmo loop.
+        boolean giveUpPause = monsterGiveUpTime > 0 && dPlayer > 1.6f;
+        if (los && dPlayer < detect && !hidden && !giveUpPause) {
             if (monsterMode != MonsterMode.CHASE) {
                 monsterMode = MonsterMode.CHASE;
                 sounds.chaseSting();
                 showMessage("Ele viu você!", flashlightOn
                         ? "A lanterna entregou você!" : "", 1900);
+                setMonsterTarget(px, pz);
+            } else if (dist(monsterTargetX, monsterTargetZ, px, pz) > 0.85f
+                    || (monsterNav.isEmpty()
+                        && monsterNav.cooldownLeft() <= 0)) {
+                setMonsterTarget(px, pz);
             }
             loseTimer = 0;
-            setMonsterTarget(px, pz);
         }
         if (hidden && monsterSawEnter) {
             // Viu entrar: vai direto ao esconderijo arrancar o jogador.
@@ -1209,65 +1328,44 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             }
         }
 
-        float factor = (float) Logic.monsterSpeedFactor(difficulty);
         float speed;
         switch (monsterMode) {
             case CHASE:
-                speed = 2.85f * factor;
+                speed = Logic.monsterChaseSpeed(difficulty);
                 loseTimer += dt;
-                if (los || noiseNow == Logic.Noise.LOUD || (hidden && monsterSawEnter)) {
+                if (los || (noiseNow == Logic.Noise.LOUD
+                        && dPlayer < Logic.loudHearRange(difficulty))
+                        || (hidden && monsterSawEnter)) {
                     loseTimer = 0;
-                    if (dist(monsterTargetX, monsterTargetZ, px, pz) > 1.2f) {
+                    if (dist(monsterTargetX, monsterTargetZ, px, pz) > 0.85f) {
                         setMonsterTarget(px, pz);
                     }
-                } else if (loseTimer > 6.0) {
+                } else if (loseTimer > Logic.monsterLoseTrailSeconds(difficulty)) {
                     monsterMode = MonsterMode.INVESTIGATE;
                     investigateWait = 0;
                 }
                 break;
             case INVESTIGATE:
-                speed = 1.9f * factor;
-                if (monsterPath.isEmpty()) {
+                speed = Logic.monsterInvestigateSpeed(difficulty);
+                if (monsterNav.isEmpty()) {
                     investigateWait += dt;
                     if (investigateWait > 2.5) monsterMode = MonsterMode.PATROL;
                 }
                 break;
             default:
-                speed = 1.25f * factor;
-                if (monsterPath.isEmpty()) {
+                speed = Logic.monsterPatrolSpeed(difficulty);
+                if (monsterNav.isEmpty()) {
                     int node = rnd.nextInt(House.NODES.length);
                     setMonsterTarget(House.NODES[node][0], House.NODES[node][1]);
                 }
         }
 
-        monsterMoving = false;
-        float[] wp = monsterPath.peek();
-        if (wp != null) {
-            float dx = wp[0] - mx, dz = wp[1] - mz;
-            float d = (float) Math.sqrt(dx * dx + dz * dz);
-            if (d < 0.55f) {
-                monsterPath.poll();
-                monsterStuck = 0;
-            } else {
-                float vx = dx / d * speed, vz = dz / d * speed;
-                float[] np = Logic.moveCircle(mx, mz, vx * (float) dt, vz * (float) dt,
-                        0.34f, House.COLLISION);
-                if (dist(np[0], np[1], mx, mz) < speed * dt * 0.25f) {
-                    monsterStuck += dt;
-                    if (monsterStuck > 1.0) {
-                        monsterPath.poll();
-                        monsterStuck = 0;
-                        if (monsterMode == MonsterMode.INVESTIGATE) investigateWait = 2.0;
-                    }
-                } else {
-                    monsterStuck = 0;
-                }
-                mx = np[0]; mz = np[1];
-                monsterMoving = true;
-                monsterAnimPhase += dt * (monsterMode == MonsterMode.CHASE ? 9.5 : 6.5);
-                mYaw = (float) Math.atan2(-vx, -vz);
-            }
-        }
+        boolean safeHidden = hidden && Logic.hiddenIsSafe(monsterSawEnter);
+        boolean canGrab = monsterMode == MonsterMode.CHASE && !safeHidden
+                && playerStillTime > 0.7
+                && (los || (hidden && monsterSawEnter)
+                    || dPlayer < Logic.MONSTER_GRAB_RADIUS);
+        stepMonster(dt, speed, canGrab);
     }
 
     private void updateAudio(double dt) {
@@ -1303,8 +1401,125 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                 int pick = rnd.nextInt(3);
                 if (pick == 0) sounds.creak();
                 else if (pick == 1) sounds.growlFar();
-                else spawnGhostFigure();
+                else if (difficulty == Logic.Difficulty.MEDIO
+                        || difficulty == Logic.Difficulty.DIFICIL) {
+                    spawnGhostFigure();
+                } else sounds.creak();
             }
+        }
+    }
+
+
+    /**
+     * Casa muito mais assombrada (0.6.0, só Pesadelo, só Sobrevivência):
+     * espíritos atravessando, monstro falso, jumpscare do nada (justo:
+     * susto sem matar, som com janela de ignorar do microfone),
+     * sussurro chamando você, paredes respirando, passos atrás e
+     * bilhete que muda de texto. Um evento a cada 14-26s, jumpscare
+     * no máximo a cada ~70s e nunca com ele de verdade por perto.
+     */
+    private void updateHaunting(double dt) {
+        if (stepsBehindLeft > 0) {
+            stepsBehindTimer -= dt;
+            if (stepsBehindTimer <= 0) {
+                stepsBehindTimer = 0.42;
+                stepsBehindLeft--;
+                sounds.monsterStep(0.5f);
+            }
+        }
+        if (playMode != PlayMode.SINGLE
+                || !Logic.hauntingEnabled(difficulty) || localMonster) return;
+        // Espírito atravessa o corredor e some.
+        if (timeSec < spiritUntil) {
+            spiritX += spiritVx * (float) dt;
+            spiritZ += spiritVz * (float) dt;
+        }
+        hauntTimer -= dt;
+        if (hauntTimer > 0) return;
+        hauntTimer = Logic.HAUNT_INTERVAL_MIN + rnd.nextDouble()
+                * (Logic.HAUNT_INTERVAL_MAX - Logic.HAUNT_INTERVAL_MIN);
+        Logic.HauntEvent ev = Logic.pickHauntEvent(rnd, lastHaunt,
+                timeSec - lastJumpscareAt);
+        if (ev == Logic.HauntEvent.JUMPSCARE && monsterDist < 4.5f) {
+            ev = Logic.HauntEvent.WHISPER_NAME; // justo: não mascara o real
+        }
+        lastHaunt = ev;
+        float fx = (float) -Math.sin(yaw), fz = (float) -Math.cos(yaw);
+        float rx = (float) Math.cos(yaw), rz = (float) -Math.sin(yaw);
+        switch (ev) {
+            case SPIRIT_CROSSING: {
+                float side = rnd.nextBoolean() ? 1f : -1f;
+                spiritX = px + fx * 6.5f + rx * 3.2f * side;
+                spiritZ = pz + fz * 6.5f + rz * 3.2f * side;
+                spiritVx = -rx * 2.6f * side;
+                spiritVz = -rz * 2.6f * side;
+                spiritYaw = (float) Math.atan2(-spiritVx, -spiritVz);
+                spiritUntil = timeSec + 2.4;
+                sounds.whisperReverse();
+                break;
+            }
+            case FAKE_MONSTER: {
+                fakeMonsterX = px + fx * 7f;
+                fakeMonsterZ = pz + fz * 7f;
+                fakeMonsterYaw = yaw + (float) Math.PI;
+                fakeMonsterUntil = timeSec + 1.3;
+                sounds.whisper();
+                break;
+            }
+            case JUMPSCARE: {
+                lastJumpscareAt = timeSec;
+                fakeMonsterX = px + fx * 1.15f;
+                fakeMonsterZ = pz + fz * 1.15f;
+                fakeMonsterYaw = yaw + (float) Math.PI;
+                fakeMonsterUntil = timeSec + 0.5;
+                scareFlash = 0.75f;
+                sounds.scare(); // janela de ignorar: não entrega pelo mic
+                sounds.growl();
+                break;
+            }
+            case WHISPER_NAME:
+                sounds.whisperReverse();
+                showMessage("...você...",
+                        "Um sussurro chamou você pelo corredor.\nNão era ele. Ou era?",
+                        3200);
+                break;
+            case WALLS_BREATHING:
+                hallucinationUntil = timeSec + 2.6;
+                sounds.creak();
+                break;
+            case STEPS_BEHIND:
+                stepsBehindLeft = 3;
+                stepsBehindTimer = 0;
+                break;
+            case NOTE_CHANGES:
+                sounds.note();
+                showMessage("Bilhete",
+                        "Não olhe atrás.\nnão olhe atrás não olhe atrás\nNÃO OLHE ATRÁS",
+                        3800);
+                break;
+        }
+    }
+
+    /** Espírito translúcido (pálido, emissivo fraco): atravessa e some. */
+    private void addSpirit(Dyn dyn, double t, float x, float z, float faceYaw) {
+        float fade = (float) Math.min(1.0,
+                Math.max(0.15, (spiritUntil - timeSec) / 2.4));
+        float em = 0.30f * fade;
+        float bobS = (float) Math.sin(t * 2.1) * 0.05f;
+        addRotBox(dyn, x, 0.75f + bobS, z, 0.52f, 1.5f, 0.34f,
+                faceYaw, 0.06f, 0.62f, 0.70f, 0.85f, em);
+        addRotBox(dyn, x, 1.72f + bobS, z, 0.30f, 0.42f, 0.28f,
+                faceYaw, 0.18f, 0.78f, 0.84f, 0.95f, em);
+        float fx = (float) -Math.sin(faceYaw), fz = (float) -Math.cos(faceYaw);
+        float rx = (float) Math.cos(faceYaw), rz = (float) -Math.sin(faceYaw);
+        for (int side = -1; side <= 1; side += 2) {
+            addBox(dyn, new House.RBox(
+                    x + fx * 0.16f + rx * 0.08f * side, 1.78f + bobS,
+                    z + fz * 0.16f + rz * 0.08f * side,
+                    0.045f, 0.045f, 0.045f, 0.85f, 0.92f, 1f, 0.9f * fade));
+            addRotBox(dyn, x + rx * 0.34f * side, 1.05f + bobS,
+                    z + rz * 0.34f * side, 0.11f, 0.95f, 0.11f,
+                    faceYaw, 0.22f * side, 0.60f, 0.68f, 0.84f, em);
         }
     }
 
@@ -2331,11 +2546,14 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     }
 
     private void updateBotMonster(double dt) {
+        trackPlayerStill(dt);
         // Monstro cego bot: só ouve. Sem visão, sem lanterna entregando.
         double noise = survivorNoiseDb();
         float dPlayer = dist(mx, mz, px, pz);
         botHearCooldown = Math.max(0, botHearCooldown - dt);
-        if (!spectator && noise > 11 && dPlayer < 19 && botHearCooldown <= 0) {
+        int botLvl = spectator ? 0
+                : Logic.botNoiseLevel(difficulty, noise, dPlayer);
+        if (botLvl == 2 && botHearCooldown <= 0) {
             botHearCooldown = 1.2;
             monsterMode = MonsterMode.CHASE;
             lastNoiseX = px; lastNoiseZ = pz;
@@ -2343,8 +2561,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             loseTimer = 0;
             sounds.growl();
             showMessage("Ele ouviu você!", "O monstro cego vem pelo barulho.", 2200);
-        } else if (!spectator && noise > 6 && dPlayer < 13
-                && monsterMode == MonsterMode.PATROL) {
+        } else if (botLvl == 1 && monsterMode == MonsterMode.PATROL) {
             monsterMode = MonsterMode.INVESTIGATE;
             setMonsterTarget(px, pz);
             investigateWait = 0;
@@ -2354,45 +2571,38 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             botSonarTimer = 17;
             sounds.sonarScream();
             showMessage("Ele gritou!", "Sonar: se você fizer barulho agora, ele sabe onde.", 2800);
-            if (!spectator && noise > 5) {
+            if (!spectator && Logic.botNoiseLevel(difficulty, noise, dPlayer) > 0) {
                 monsterMode = MonsterMode.CHASE;
                 setMonsterTarget(px, pz);
                 loseTimer = 0;
             }
         }
-        float speed = monsterMode == MonsterMode.CHASE ? 3.15f
-                : monsterMode == MonsterMode.INVESTIGATE ? 2.2f : 1.45f;
+        float speed = monsterMode == MonsterMode.CHASE
+                ? Logic.monsterChaseSpeed(difficulty)
+                : monsterMode == MonsterMode.INVESTIGATE
+                        ? Logic.monsterInvestigateSpeed(difficulty)
+                        : Logic.monsterPatrolSpeed(difficulty);
         if (monsterMode == MonsterMode.CHASE) {
             loseTimer += dt;
-            if (loseTimer > 5) {
+            if (loseTimer > Logic.monsterLoseTrailSeconds(difficulty)) {
                 monsterMode = MonsterMode.INVESTIGATE;
                 investigateWait = 0;
             }
         } else if (monsterMode == MonsterMode.INVESTIGATE
-                && monsterPath.isEmpty()) {
+                && monsterNav.isEmpty()) {
             investigateWait += dt;
             if (investigateWait > 2.5) monsterMode = MonsterMode.PATROL;
         }
-        if (monsterMode == MonsterMode.PATROL && monsterPath.isEmpty()) {
+        if (monsterMode == MonsterMode.PATROL && monsterNav.isEmpty()) {
             int node = rnd.nextInt(House.NODES.length);
             setMonsterTarget(House.NODES[node][0], House.NODES[node][1]);
         }
-        monsterMoving = false;
-        float[] wp = monsterPath.peek();
-        if (wp != null) {
-            float dx = wp[0] - mx, dz = wp[1] - mz;
-            float d = (float) Math.hypot(dx, dz);
-            if (d < 0.55f) monsterPath.poll();
-            else {
-                float[] np = Logic.moveCircle(mx, mz,
-                        dx / d * speed * (float) dt,
-                        dz / d * speed * (float) dt, 0.34f, House.COLLISION);
-                mx = np[0]; mz = np[1];
-                mYaw = (float) Math.atan2(-dx, -dz);
-                monsterMoving = true;
-                monsterAnimPhase += dt * (monsterMode == MonsterMode.CHASE ? 9.5 : 6.5);
-            }
-        }
+        // Mesma navegação do solo (0.6.2): contorna, agarra no canto
+        // se ouviu e o jogador ficou parado, ou desiste — sem travar.
+        boolean safeHidden = hidden && Logic.hiddenIsSafe(monsterSawEnter);
+        boolean canGrab = monsterMode == MonsterMode.CHASE && !safeHidden
+                && playerStillTime > 0.7;
+        stepMonster(dt, speed, canGrab);
     }
 
     private void win() {
@@ -2438,32 +2648,34 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             "precision mediump float;\n" +
             "varying vec3 vPos; varying vec3 vNormal; varying vec4 vColor;\n" +
             "uniform vec3 uCamPos; uniform vec3 uCamDir; uniform float uFlicker;\n" +
-            "uniform float uFlash; uniform float uDark;\n" +
+            "uniform float uFlash; uniform float uDark; uniform float uAmbient;\n" +
             "uniform float uLightning; uniform float uFlashRange; uniform float uOutdoor;\n" +
             "uniform vec3 uCandles[4]; uniform float uCandleOn[4];\n" +
             "uniform vec3 uLamps[6]; uniform float uLampOn[6];\n" +
             "uniform vec3 uObjective; uniform float uObjectiveOn;\n" +
             "uniform float uBlind; uniform float uSonar; uniform float uQuality;\n" +
-            "uniform float uMenu; uniform float uMenuEyes;\n" +
+            "uniform float uMenu; uniform float uMenuEyes; uniform float uBrightness;\n" +
             "float hash(vec3 p){ return fract(sin(dot(p,vec3(12.9898,78.233,37.719)))*43758.5453); }\n" +
             "void main(){\n" +
             " vec3 toFrag=vPos-uCamPos; float dist=length(toFrag); vec3 dir=toFrag/max(dist,0.001);\n" +
             " float aimDot=dot(dir,uCamDir);\n" +
-            " float cone=smoothstep(0.845,0.965,aimDot);\n" +
-            " float hotspot=smoothstep(0.968,0.998,aimDot);\n" +
-            " float atten=1.0/(1.0+0.04*dist+0.020*dist*dist);\n" +
-            " atten*=1.0-smoothstep(uFlashRange,uFlashRange+1.4,dist)*0.92;\n" +
+            " float cone=smoothstep(0.80,0.95,aimDot);\n" +
+            " float spill=smoothstep(0.35,0.85,aimDot);\n" +
+            " float hotspot=smoothstep(0.955,0.995,aimDot);\n" +
+            " float atten=1.0/(1.0+0.03*dist+0.014*dist*dist);\n" +
+            " atten*=1.0-smoothstep(uFlashRange,uFlashRange+2.0,dist)*0.92;\n" +
             " vec3 n=normalize(vNormal);\n" +
             " float diff=max(dot(n,-dir),0.0);\n" +
             " vec3 refl=reflect(dir,n);\n" +
             " float spec=pow(max(dot(refl,-dir),0.0),28.0)*0.20;\n" +
             " float moon=max(dot(n,normalize(vec3(0.35,0.8,-0.45))),0.0)\n" +
-            "   *(0.035+0.11*uOutdoor)*uDark;\n" +
+            "   *(0.05+0.16*uOutdoor)*uDark;\n" +
             " float bolt=max(dot(n,normalize(vec3(-0.4,0.85,0.35))),0.0)*uLightning\n" +
             "   *(0.25+0.75*uOutdoor);\n" +
-            " float light=0.013*uDark + moon + bolt\n" +
-            "   + uFlash*cone*atten*(0.10+1.25*diff+spec)*uFlicker\n" +
-            "   + uFlash*hotspot*atten*0.55*uFlicker;\n" +
+            " float light=uAmbient + 0.013*uDark + moon + bolt\n" +
+            "   + uFlash*cone*atten*(0.12+1.45*diff+spec)*uFlicker\n" +
+            "   + uFlash*hotspot*atten*0.65*uFlicker\n" +
+            "   + uFlash*spill*atten*0.22*(0.3+diff)*uFlicker;\n" +
             // Menu escuro (0.5.3, pedido do Davi): casa e monstro
             // mergulhados no preto, só os olhos vermelhos aparecem.
             // Sem luz de cinema; o relâmpago ocasional (bolt) revela a
@@ -2471,8 +2683,8 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             " light*=1.0-uMenu*0.94;\n" +
             " for(int i=0;i<4;i++){\n" +
             "   vec3 cd=uCandles[i]-vPos; float cdist=length(cd);\n" +
-            "   float ca=uCandleOn[i]/(1.0+1.5*cdist*cdist);\n" +
-            "   light+=ca*max(dot(n,cd/max(cdist,0.001)),0.0)*0.95;\n" +
+            "   float ca=uCandleOn[i]/(1.0+0.85*cdist*cdist);\n" +
+            "   light+=ca*max(dot(n,cd/max(cdist,0.001)),0.0)*1.05;\n" +
             " }\n" +
             " if(uQuality>0.5){ for(int i=0;i<6;i++){\n" +
             "   vec3 ld=uLamps[i]-vPos; float ldist=length(ld);\n" +
@@ -2493,8 +2705,8 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             " float emissive=vColor.a;\n" +
             " if(uMenu>0.5) emissive=emissive>1.2 ? emissive*uMenuEyes\n" +
             "   : emissive*0.03;\n" +
-            " vec3 col=base*(light+wet)+vColor.rgb*emissive;\n" +
-            " col=mix(vec3(0.005,0.005,0.009),col,fog);\n" +
+            " vec3 col=(base*(light+wet)+vColor.rgb*emissive)*uBrightness;\n" +
+            " col=mix(vec3(0.008,0.009,0.014),col,fog);\n" +
             " if(uBlind>0.5){\n" +
             "   float fres=pow(1.0-abs(dot(n,-dir)),2.0);\n" +
             "   float sfade=exp(-dist*0.11);\n" +
@@ -2505,9 +2717,9 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             "}";
 
     private int program, aPos, aNormal, aColor, uMvp, uModel, uCamPos, uCamDir;
-    private int uFlicker, uFlash, uDark, uCandles, uCandleOn, uLamps, uLampOn;
+    private int uFlicker, uFlash, uDark, uAmbient, uCandles, uCandleOn, uLamps, uLampOn;
     private int uLightning, uFlashRange, uOutdoor;
-    private int uObjective, uObjectiveOn, uBlind, uSonar, uQuality, uMenu, uMenuEyes;
+    private int uObjective, uObjectiveOn, uBlind, uSonar, uQuality, uMenu, uMenuEyes, uBrightness;
     private float[] objectiveUniform; // {x,y,z,on} calculado no buildDynamic
     private final float[] modelMat = new float[16];
     private static final float[] IDENTITY = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
@@ -2592,6 +2804,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         uFlicker = GLES20.glGetUniformLocation(program, "uFlicker");
         uFlash = GLES20.glGetUniformLocation(program, "uFlash");
         uDark = GLES20.glGetUniformLocation(program, "uDark");
+        uAmbient = GLES20.glGetUniformLocation(program, "uAmbient");
         uCandles = GLES20.glGetUniformLocation(program, "uCandles");
         uCandleOn = GLES20.glGetUniformLocation(program, "uCandleOn");
         uLightning = GLES20.glGetUniformLocation(program, "uLightning");
@@ -2604,6 +2817,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         uQuality = GLES20.glGetUniformLocation(program, "uQuality");
         uMenu = GLES20.glGetUniformLocation(program, "uMenu");
         uMenuEyes = GLES20.glGetUniformLocation(program, "uMenuEyes");
+        uBrightness = GLES20.glGetUniformLocation(program, "uBrightness");
         uLamps = GLES20.glGetUniformLocation(program, "uLamps");
         uLampOn = GLES20.glGetUniformLocation(program, "uLampOn");
         // Geometria estatica em blocos por área: culling por distancia.
@@ -2703,8 +2917,12 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         float eyeY = menu ? 1.62f : eyeSmooth + bob;
         float sway = (float) Math.cos(bobPhase * 0.5) * 0.02f * bobAmp;
         // Menu: dolly/pan lentos de cinema, sem sair do lugar.
-        float camYaw = menu ? yaw + (float) Math.sin(menuT * 0.10) * 0.055f : yaw;
+        boolean hallucinating = !menu && timeSec < hallucinationUntil;
+        float camYaw = menu ? yaw + (float) Math.sin(menuT * 0.10) * 0.055f
+                : hallucinating ? yaw + (float) Math.sin(menuT * 2.6) * 0.035f
+                : yaw;
         float camPitch = menu ? pitch + (float) Math.sin(menuT * 0.07 + 1.2) * 0.02f
+                : hallucinating ? pitch + (float) Math.sin(menuT * 3.1) * 0.028f
                 : pitch;
         float camX = px + (float) Math.cos(yaw) * sway
                 + (menu ? (float) Math.sin(menuT * 0.05) * 0.22f : 0f);
@@ -2741,14 +2959,21 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         GLES20.glUniform1f(uFlash, (!menu && flashlightOn) ? 1f : 0f);
         GLES20.glUniform1f(uLightning, menu ? menuLightning(menuT)
                 : (float) lightning * 0.85f);
-        float flashRange = Logic.rayHitDistance(camX, camZ, dirX, dirZ, 16f,
+        float flashRange = Logic.rayHitDistance(camX, camZ, dirX, dirZ, 18f,
                 House.LOS_BLOCKERS);
         GLES20.glUniform1f(uFlashRange, flashRange + 0.6f);
         GLES20.glUniform1f(uOutdoor, pz > House.MAX_Z - 0.4f ? 1f : 0f);
         // Menu bem escuro (0.5.3): quase preto, só os olhos vermelhos
         // do monstro (pulsando/piscando). Gameplay intacto.
+        double eyeAdapt = menu ? 0.0 : Logic.eyeAdaptation(darkSeconds);
         GLES20.glUniform1f(uDark, menu ? 0.35f
-                : (float) Logic.darknessFactor(difficulty));
+                : (float) (Logic.darknessFactor(effDiff())
+                        * (1.0 + 0.35 * eyeAdapt)));
+        GLES20.glUniform1f(uAmbient, menu ? 0f
+                : (float) (Logic.ambientLight(effDiff())
+                        + eyeAdapt * Logic.eyeAdaptAmbientBoost(effDiff())));
+        // Brilho só no gameplay: menu escuro só olhos não muda.
+        GLES20.glUniform1f(uBrightness, menu ? 1f : brightness);
         GLES20.glUniform1f(uMenu, menu ? 1f : 0f);
         GLES20.glUniform1f(uMenuEyes, menu ? menuEyeGlow(menuT) : 1f);
         float[] candlePos = new float[12];
@@ -2757,8 +2982,10 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             candlePos[i * 3] = House.CANDLES[i][0];
             candlePos[i * 3 + 1] = 1.12f;
             candlePos[i * 3 + 2] = House.CANDLES[i][1];
+            float candleBase = menu ? 0.10f
+                    : 0.85f * Logic.candleIntensityScale(effDiff());
             candleOn[i] = candleLit[i]
-                    ? (menu ? 0.10f : 0.85f) + rnd.nextFloat() * (menu ? 0.04f : 0.3f) : 0f;
+                    ? candleBase + rnd.nextFloat() * (menu ? 0.04f : 0.3f) : 0f;
         }
         GLES20.glUniform3fv(uCandles, 4, candlePos, 0);
         GLES20.glUniform1fv(uCandleOn, 4, candleOn, 0);
@@ -2773,8 +3000,13 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             if (menu) lampOn[i] = mode == 1 ? 0.02f
                     : (rnd.nextFloat() < 0.16f ? 0.05f : 0.008f);
             else if (boost) lampOn[i] = 1.5f;
-            else if (mode == 1) lampOn[i] = 0.34f;
-            else lampOn[i] = rnd.nextFloat() < 0.16f ? 0.5f : 0.05f; // piscando
+            else {
+                // 0.6.0: Fácil todas acesas; Médio algumas; Difícil/
+                // Pesadelo apagadas (breu, só lanterna/velas/lua fraca).
+                float base = Logic.lampBaseIntensity(effDiff(), mode);
+                lampOn[i] = mode == 1 ? base
+                        : (rnd.nextFloat() < 0.16f ? base * 4f : base);
+            }
         }
         GLES20.glUniform3fv(uLamps, 6, lampPos, 0);
         GLES20.glUniform1fv(uLampOn, 6, lampOn, 0);
@@ -3185,16 +3417,25 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         // dele + luz local no shader (uObjective). Sem coluna atravessando
         // a tela, sem negócio azul no quintal.
         float[] obj = localMonster ? null : objectivePoint();
-        objectiveUniform = obj == null ? null
-                : new float[]{obj[0], obj[1], obj[2],
-                        0.55f + 0.45f * (float) Math.sin(t * 3.4)};
+        float dObj = obj == null ? -1f : dist(camX, camZ, obj[0], obj[2]);
+        // 0.6.0: orientação por dificuldade — Fácil setinha sempre +
+        // distância + luzinha; Médio setinha de vez em quando (sem
+        // distância) + luzinha; Difícil/Pesadelo nada.
+        boolean glowOn = obj != null
+                && Logic.objectiveGlowVisible(effDiff(), dObj);
+        objectiveUniform = glowOn
+                ? new float[]{obj[0], obj[1], obj[2],
+                        0.55f + 0.45f * (float) Math.sin(t * 3.4)}
+                : null;
         if (obj != null) {
-            float dObj = dist(camX, camZ, obj[0], obj[2]);
             objectiveDist = dObj;
             objectiveBearingDeg = (float) Logic.objectiveBearingDeg(
                     px, pz, yaw, obj[0], obj[2]);
+            objectiveArrowVisible = Logic.objectiveArrowVisible(
+                    effDiff(), timeSec, dObj);
+            objectiveArrowDistance = Logic.objectiveArrowShowsDistance(effDiff());
             float glow = (float) Logic.objectiveGlow(t, dObj);
-            if (dObj < 16f) {
+            if (glowOn) {
                 float ringR = 0.34f + 0.07f * (float) Math.sin(t * 3.4);
                 for (int i = 0; i < 8; i++) {
                     double ang = t * 1.6 + i * Math.PI / 4;
@@ -3211,6 +3452,8 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         } else {
             objectiveDist = -1f;
             objectiveBearingDeg = Float.NaN;
+            objectiveArrowVisible = false;
+            objectiveArrowDistance = false;
         }
         // Boneca amaldiçoada: muda de lugar a cada trovoada.
         float[] doll = dollDelivered
@@ -3300,6 +3543,13 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         }
         if (timeSec < ghostUntil && !localMonster) {
             addMonster(dyn, t, ghostX, ghostZ, ghostYaw, 1f, true);
+        }
+        if (timeSec < spiritUntil && !localMonster) {
+            addSpirit(dyn, t, spiritX, spiritZ, spiritYaw);
+        }
+        if (timeSec < fakeMonsterUntil && !localMonster) {
+            addMonster(dyn, t, fakeMonsterX, fakeMonsterZ, fakeMonsterYaw,
+                    1.05f, true);
         }
         // Monstro: IA (single), bot cego (treino) ou outro jogador (LAN).
         // Jogando DE monstro, não desenha o próprio corpo.
@@ -3430,7 +3680,9 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     private void addMonster(Dyn dyn, double t, float x, float z,
                             float faceYaw, float scale, boolean ghost) {
         boolean chase0 = monsterMode == MonsterMode.CHASE || state == State.CAUGHT;
-        boolean moving = monsterMoving || chase0;
+        // 0.6.2: "andando" é velocidade real; bloqueado ele agarra/
+        // fareja com animação no tempo, sem pose congelada.
+        boolean moving = monsterMoving || state == State.CAUGHT;
         float bobM = (float) Logic.monsterBob(monsterAnimPhase, moving) * scale;
         float sway = (float) (Math.sin(t * 1.7) * 0.05f
                 + Math.sin(monsterAnimPhase) * (moving ? 0.07f : 0f)) * scale;
@@ -3448,11 +3700,11 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         addRotBox(dyn, x + sway, (1.78f + breathe) * scale, z, 0.84f * scale, 0.5f * scale,
                 0.5f * scale, faceYaw, sway, dark + 0.015f, dark + 0.015f, dark + 0.035f, 0f);
         boolean chase = chase0;
-        float armSwing = (float) Logic.monsterArmSwing(monsterAnimPhase, chase);
         float armY = (chase ? 1.72f : 1.28f) * scale + bobM;
         for (int side = -1; side <= 1; side += 2) {
-            float armTilt = (chase ? 0.95f : 0.28f)
-                    + (moving ? armSwing * side : (float) Math.sin(t * 1.3 + side) * 0.05f);
+            float armTilt = (float) Logic.monsterArmTilt(chase,
+                    monsterMode == MonsterMode.INVESTIGATE, moving,
+                    monsterAnimPhase, t, side);
             float reach = chase ? 0.30f * scale : 0f;
             float ax = x + rx * 0.48f * scale * side + sway + fx * reach;
             float az = z + rz * 0.48f * scale * side + fz * reach;

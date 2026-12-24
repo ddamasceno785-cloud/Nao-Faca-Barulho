@@ -50,9 +50,12 @@ public final class MainActivity extends Activity implements GameView.Listener,
     private boolean lastWasMultiplayer, lastWasTraining;
     private int pendingTrain; // 0 nenhum, 1 monstro, 2 sobrevivente
     private TextView menuStatus, bestText, endTitle, endBody;
-    private TextView sensLabel, volumeLabel, micModeLabel;
-    private SeekBar sensBar, volumeBar;
-    private Button diffFacil, diffNormal, diffPesadelo, invertBtn, qualityBtn, micBtn, bobBtn;
+    private TextView sensLabel, volumeLabel, micModeLabel, brightnessLabel;
+    private SeekBar sensBar, volumeBar, brightnessBar;
+    private final Button[] diffBtns = new Button[4];
+    private final Button[] modeDiffBtns = new Button[4];
+    private TextView diffDesc, modeDiffDesc;
+    private Button invertBtn, qualityBtn, micBtn, bobBtn;
     private boolean lastMicMode = true;
     private boolean pendingMicStart;
 
@@ -62,13 +65,37 @@ public final class MainActivity extends Activity implements GameView.Listener,
     private int qualityMode() { return prefs().getInt("qualityMode", 0); }
     private boolean leveForced() { return qualityMode() == 1; }
     private Logic.Difficulty difficulty() {
-        int d = prefs().getInt("diff", 1);
-        return d == 0 ? Logic.Difficulty.FACIL
-                : d == 2 ? Logic.Difficulty.PESADELO : Logic.Difficulty.NORMAL;
+        return Logic.difficultyFromPref(prefs().getInt("diff", 1));
+    }
+
+    /** Migra a preferência antiga (Fácil/Normal/Pesadelo) uma vez:
+     *  Normal vira Médio, Pesadelo continua Pesadelo (0.6.0). */
+    private void migrateDifficultyPref() {
+        SharedPreferences pr = prefs();
+        if (!pr.getBoolean("diffV2", false)) {
+            int migrated = Logic.migrateDifficultyPref(
+                    pr.getInt("diff", 1), false);
+            pr.edit().putInt("diff", migrated).putBoolean("diffV2", true).apply();
+        }
+    }
+
+    /** Linha com as 4 dificuldades + descrição da escolhida. */
+    private LinearLayout difficultyRow(Button[] store, TextView descLabel) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        Logic.Difficulty[] all = Logic.Difficulty.values();
+        for (int i = 0; i < all.length; i++) {
+            final int idx = i;
+            store[i] = smallBtn(Logic.difficultyName(all[i]));
+            store[i].setOnClickListener(v -> setDifficulty(idx));
+            row.addView(store[i]);
+        }
+        return row;
     }
 
     @Override protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+        migrateDifficultyPref();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         FrameLayout root = new FrameLayout(this);
         game = new GameView(this);
@@ -86,6 +113,7 @@ public final class MainActivity extends Activity implements GameView.Listener,
         updateBestText();
         refreshOptionButtons();
         game.setVolume(prefs().getInt("volume", 85) / 100f);
+        game.setBrightnessPref(prefs().getInt("brightness", 50));
         game.setQualityMode(qualityMode());
         game.setShowFps(prefs().getBoolean("showFps", false));
         game.startMenuAmbience();
@@ -219,7 +247,7 @@ public final class MainActivity extends Activity implements GameView.Listener,
         titleLp.setMargins(layout.marginPx, dp(24), 0, 0);
         frame.addView(titleCol, titleLp);
 
-        TextView ver = tv("versão 0.5.3", 11, Color.argb(170, 200, 203, 210), false);
+        TextView ver = tv("versão 0.6.0", 11, Color.argb(170, 200, 203, 210), false);
         ver.setGravity(Gravity.RIGHT);
         FrameLayout.LayoutParams verLp = new FrameLayout.LayoutParams(-2, -2);
         verLp.gravity = Gravity.BOTTOM | Gravity.RIGHT;
@@ -296,6 +324,16 @@ public final class MainActivity extends Activity implements GameView.Listener,
                 + "Só o VOLUME do barulho viaja na rede, nunca sua voz. "
                 + "Sem amigo por perto: treine com bot, de monstro ou de "
                 + "sobrevivente.\n\n"
+                + "DIFICULDADES\n"
+                + "Fácil: setinha sempre mostrando o caminho, ele super "
+                + "surdo e lento, casa clara. Médio: setinha só de vez em "
+                + "quando, ele normal, partes escuras. Difícil: bem escuro, luar mínimo, "
+                + "total, ele ouve muito bem e corre muito, sem "
+                + "orientação nenhuma. Pesadelo: lanterna gasta 2x mais "
+                + "rápido, ele absurdo de rápido e ouve até você "
+                + "andando (só agachado é seguro), 7 missões e a casa "
+                + "assombrada: espíritos, jumpscares e alucinações. "
+                + "No multiplayer vale o Médio pra todo mundo.\n\n"
                 + "DICAS\n"
                 + "A casa tem voltas: use os corredores pra despistar. "
                 + "Luminárias piscando, TV chiando e janelas abertas atraem ele. "
@@ -419,6 +457,10 @@ public final class MainActivity extends Activity implements GameView.Listener,
         col.addView(single);
         col.addView(tv("Sozinho contra ele: ache a chave, cumpra as tarefas "
                 + "e escape em silêncio.", 12, Color.rgb(190, 195, 205), false));
+        col.addView(tv("Dificuldade", 13, Color.rgb(255, 220, 150), true));
+        modeDiffDesc = tv("", 12, Color.rgb(190, 195, 205), false);
+        col.addView(difficultyRow(modeDiffBtns, modeDiffDesc));
+        col.addView(modeDiffDesc);
         Button mp = btn("Multiplayer — monstro cego", false, 17, 58);
         mp.setOnClickListener(v -> {
             game.uiClick();
@@ -709,21 +751,12 @@ public final class MainActivity extends Activity implements GameView.Listener,
         micModeLabel = tv("", 12, Color.rgb(190, 195, 205), false);
         col.addView(micModeLabel);
         col.addView(tv("Dificuldade", 14, Color.rgb(255, 220, 150), true));
-        LinearLayout diffRow = new LinearLayout(this);
-        diffRow.setOrientation(LinearLayout.HORIZONTAL);
-        diffFacil = smallBtn("Fácil");
-        diffNormal = smallBtn("Normal");
-        diffPesadelo = smallBtn("Pesadelo");
-        diffFacil.setOnClickListener(v -> setDifficulty(0));
-        diffNormal.setOnClickListener(v -> setDifficulty(1));
-        diffPesadelo.setOnClickListener(v -> setDifficulty(2));
-        diffRow.addView(diffFacil);
-        diffRow.addView(diffNormal);
-        diffRow.addView(diffPesadelo);
-        col.addView(diffRow);
-        col.addView(tv("Fácil: 3 tarefas, ele mais lento e casa menos escura.\n"
-                + "Pesadelo: 5 tarefas, ele rápido, ouve melhor e breu total.",
-                12, Color.rgb(190, 195, 205), false));
+        diffDesc = tv("", 12, Color.rgb(190, 195, 205), false);
+        col.addView(difficultyRow(diffBtns, diffDesc));
+        col.addView(diffDesc);
+        col.addView(tv("No multiplayer vale o Médio pra todo mundo "
+                + "(justo e sincronizado).",
+                11, Color.rgb(150, 155, 165), false));
 
         sensLabel = tv("", 14, Color.rgb(255, 220, 150), true);
         col.addView(sensLabel);
@@ -743,6 +776,16 @@ public final class MainActivity extends Activity implements GameView.Listener,
         });
         col.addView(volumeBar);
         updateVolumeLabel();
+
+        brightnessLabel = tv("", 14, Color.rgb(255, 220, 150), true);
+        col.addView(brightnessLabel);
+        brightnessBar = seek(prefs().getInt("brightness", 50), p -> {
+            prefs().edit().putInt("brightness", p).apply();
+            game.setBrightnessPref(p);
+            updateBrightnessLabel();
+        });
+        col.addView(brightnessBar);
+        updateBrightnessLabel();
 
         invertBtn = btn("", false, 14, 50);
         invertBtn.setOnClickListener(v -> {
@@ -846,10 +889,14 @@ public final class MainActivity extends Activity implements GameView.Listener,
 
     private void refreshOptionButtons() {
         int d = prefs().getInt("diff", 1);
-        if (diffFacil != null) {
-            markSelected(diffFacil, d == 0);
-            markSelected(diffNormal, d == 1);
-            markSelected(diffPesadelo, d == 2);
+        for (int i = 0; i < 4; i++) {
+            if (diffBtns[i] != null) markSelected(diffBtns[i], d == i);
+            if (modeDiffBtns[i] != null) markSelected(modeDiffBtns[i], d == i);
+        }
+        String desc = Logic.difficultyDescription(difficulty());
+        if (diffDesc != null) diffDesc.setText(desc);
+        if (modeDiffDesc != null) modeDiffDesc.setText(desc);
+        if (invertBtn != null) {
             invertBtn.setText("Inverter câmera: "
                     + (prefs().getBoolean("invert", false) ? "LIGADO" : "desligado"));
             qualityBtn.setText("Qualidade gráfica: "
@@ -881,6 +928,12 @@ public final class MainActivity extends Activity implements GameView.Listener,
 
     private void updateVolumeLabel() {
         volumeLabel.setText("Volume dos sons: " + volumeBar.getProgress() + "%");
+    }
+
+    private void updateBrightnessLabel() {
+        int p = brightnessBar.getProgress();
+        brightnessLabel.setText("Brilho: " + p + "%"
+                + (p == 50 ? " (padrão)" : ""));
     }
 
     private View buildEndPanel() {

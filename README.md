@@ -33,14 +33,45 @@ Recursos principais:
   caixa, casinha de cachorro, galpão): se ela não viu você entrar, ela
   perde o rastro. **Agachar** anda devagar e quase sem barulho.
 - **Mira central**: interagir é mirar — a mira acende sobre o objeto e
-  mostra a ação. O objeto procurado tem uma luz pulsante nele mesmo.
+  mostra a ação. Nas dificuldades com orientação, o objeto procurado
+  tem uma luz pulsante nele mesmo.
 - Casa viva e animada: entidade andando, investigando e perseguindo,
   ventilador girando, balanço do parquinho se mexendo sozinho, trovões
   com relâmpago, chuva, boneca que muda de lugar a cada trovoada e
   jumpscare na captura.
-- Dificuldades Fácil, Normal e Pesadelo, qualidade gráfica com ajuste
-  automático de desempenho e controles padrão dos jogos mobile atuais
-  (joystick grande e botões circulares).
+- Quatro dificuldades (abaixo), opção de **Brilho** nas configurações,
+  qualidade gráfica com ajuste automático de desempenho e controles
+  padrão dos jogos mobile atuais (joystick grande e botões circulares).
+
+## Dificuldades
+
+A dificuldade é escolhida nas configurações ou ao iniciar a
+Sobrevivência, e muda orientação, escuridão, audição e velocidade da
+entidade e o número de missões:
+
+- **Fácil** — para aprender: casa clara, setinha sempre orientando com
+  direção e distância e luz no objeto procurado; entidade super surda
+  e lenta; 3 missões.
+- **Médio** — setinha só de vez em quando, sem distância, com luz no
+  objeto; entidade e audição normais; algumas partes da casa escuras;
+  4 missões.
+- **Difícil** — breu, só lanterna, velas e luar fraco; entidade ouve
+  muito bem (até o passo normal entrega) e corre muito; nenhuma
+  orientação; 5 missões.
+- **Pesadelo** — lanterna gasta o dobro, entidade mais rápida que você
+  correndo e ouve até você andando (só agachado é seguro); 7 missões;
+  e a casa fica muito mais assombrada: espíritos atravessando
+  corredores, jumpscares repentinos, entidade falsa que some,
+  sussurros, paredes respirando, passos atrás de você sem ninguém e
+  bilhete que muda de texto. Mesmo assim é possível escapar:
+  esconderijo sem ser visto entrar continua seguro, agachar continua
+  silencioso e ela perde o rastro.
+
+No Difícil e no Pesadelo há um mínimo de luar para distinguir
+silhuetas, a lanterna tem círculo maior com penumbra ao redor e os
+olhos se adaptam depois de alguns segundos no escuro. A opção
+**Brilho** nas configurações permite ajustar a escuridão à tela de
+cada aparelho.
 
 ## Modos de jogo
 
@@ -51,10 +82,12 @@ Recursos principais:
   (voz real, passos, corrida), com um grito de sonar que revela a casa
   por um segundo. Os sobreviventes cumprem as tarefas juntos e tentam
   escapar; quem é capturado vira fantasma espectador. Crie a sala e
-  compartilhe o código de 4 dígitos, ou entre por código ou IP.
+  compartilhe o código de 4 dígitos, ou entre por código ou IP. No
+  multiplayer vale o Médio para todo mundo, para a partida ser justa e
+  sincronizada.
 - **Treino com bot** — jogue de monstro cego contra um sobrevivente bot,
   ou de sobrevivente contra um monstro bot que só ouve, para treinar
-  com um celular só.
+  com um celular só. A dificuldade escolhida escala o bot monstro.
 
 ## Como instalar
 

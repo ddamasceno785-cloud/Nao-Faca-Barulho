@@ -429,9 +429,12 @@ public final class HudView extends View {
                         Color.rgb(255, 230, 170), Paint.Align.CENTER, true);
             }
         }
-        // Setinha discreta do objetivo quando ele está fora da mira/longe.
-        if (!game.localMonster && !Float.isNaN(game.objectiveBearingDeg)
-                && game.objectiveDist > 3.2f) {
+        // Setinha do objetivo por dificuldade (0.6.0): Fácil sempre
+        // (com distância), Médio só de vez em quando (sem distância),
+        // Difícil/Pesadelo nunca — quem decide é o GameView/Logic.
+        if (!game.localMonster && game.objectiveArrowVisible
+                && !Float.isNaN(game.objectiveBearingDeg)
+                && game.objectiveDist > 1.2f) {
             double brg = Math.toRadians(game.objectiveBearingDeg);
             float ax = w / 2f + (float) Math.sin(brg) * dp(64);
             float ay = h / 2f - (float) Math.cos(brg) * dp(64);
@@ -447,8 +450,10 @@ public final class HudView extends View {
                     ay - (float) Math.sin(brg) * s1 * 0.7f);
             tri.close();
             c.drawPath(tri, paint);
-            text(c, Math.round(game.objectiveDist) + "m", ax, ay + dp(24), 11,
-                    Color.rgb(255, 220, 150), Paint.Align.CENTER, true);
+            if (game.objectiveArrowDistance) {
+                text(c, Math.round(game.objectiveDist) + "m", ax, ay + dp(24), 11,
+                        Color.rgb(255, 220, 150), Paint.Align.CENTER, true);
+            }
         }
         // Ondas de barulho do monstro cego (direção + intensidade).
         if (game.localMonster) {

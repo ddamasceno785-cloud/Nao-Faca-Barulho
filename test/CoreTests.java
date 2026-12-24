@@ -90,6 +90,64 @@ public final class CoreTests {
         return false;
     }
 
+    /** Rota inicial igual à do GameView (grafo de cômodos + portas). */
+    private static List<float[]> nodeRoute(float mx, float mz, float tx, float tz) {
+        ArrayDeque<float[]> path = new ArrayDeque<>();
+        int from = House.nearestNode(mx, mz), to = House.nearestNode(tx, tz);
+        List<Integer> nodes = House.path(from, to);
+        float dNode = (float) Math.hypot(mx - House.NODES[from][0],
+                mz - House.NODES[from][1]);
+        boolean targetShed = tx > 8.1f && tz > 12.7f && tz < 17.7f;
+        boolean monsterShed = mx > 8.1f && mz > 12.7f && mz < 17.7f;
+        for (int i = 0; i < nodes.size(); i++) {
+            if (i > 0) path.add(House.doorBetween(nodes.get(i - 1), nodes.get(i)));
+            if (i == 0 && dNode < 0.6f) continue;
+            if (nodes.get(i) == 15 && targetShed != monsterShed) continue;
+            path.add(new float[]{House.NODES[nodes.get(i)][0],
+                    House.NODES[nodes.get(i)][1]});
+        }
+        if (monsterShed && !targetShed) {
+            path.addFirst(new float[]{6.9f, 11.6f});
+            path.addFirst(new float[]{6.9f, 15.2f});
+        } else if (targetShed && !monsterShed) {
+            path.add(new float[]{6.9f, 11.6f});
+            path.add(new float[]{6.9f, 15.2f});
+        }
+        path.add(new float[]{tx, tz});
+        return new ArrayList<>(path);
+    }
+
+    /**
+     * Simula a perseguição ao jogador PARADO (cenário do print do Davi):
+     * retorna segundos até capturar/agarrar/desistir/chegar, ou -1 se
+     * ficou bugado além do limite. canGrab=false simula investigar sem
+     * saber exatamente onde ele está (tem que desistir, não travar).
+     */
+    private static double simulateChase(float mx, float mz, float px, float pz,
+                                        Logic.Difficulty diff, boolean canGrab) {
+        Logic.MonsterNav nav = new Logic.MonsterNav();
+        nav.setRoute(nodeRoute(mx, mz, px, pz), px, pz, mx, mz);
+        double dt = 1.0 / 24.0;
+        float speed = Logic.monsterChaseSpeed(diff);
+        for (int f = 0; f < 24 * 20; f++) {
+            double d = Math.hypot(px - mx, pz - mz);
+            if (canGrab && d < Logic.MONSTER_CAPTURE_RADIUS) return f * dt;
+            boolean los = d < 7.5 && !Logic.segmentBlocked(mx, mz, px, pz,
+                    House.LOS_BLOCKERS);
+            boolean grab = canGrab && (los || d < Logic.MONSTER_GRAB_RADIUS);
+            Logic.NavResult r = nav.step(dt, mx, mz, speed, House.COLLISION,
+                    House.MIN_X, House.MAX_X, House.MIN_Z, House.YARD_MAX_Z,
+                    grab);
+            mx = r.x; mz = r.z;
+            if (r.event == Logic.NavEvent.GRAB
+                    || r.event == Logic.NavEvent.ABANDONED
+                    || r.event == Logic.NavEvent.ARRIVED) {
+                return f * dt;
+            }
+        }
+        return -1;
+    }
+
     public static void main(String[] args) throws Exception {
         check("silêncio classifica QUIET", Logic.classify(2, 1.0) == Logic.Noise.QUIET);
         check("sussurro classifica WHISPER", Logic.classify(13, 1.0) == Logic.Noise.WHISPER);
@@ -135,14 +193,17 @@ public final class CoreTests {
             if (Logic.drawTasks(rnd, 5, false).contains(Logic.TaskType.WHISPER)) noMicOk = false;
         }
         check("sem microfone nunca sorteia sussurro", noMicOk);
-        check("dificuldade: tarefas 3/4/5",
+        check("dificuldade: missões 3/4/5/7",
                 Logic.tasksForDifficulty(Logic.Difficulty.FACIL) == 3
-                && Logic.tasksForDifficulty(Logic.Difficulty.NORMAL) == 4
-                && Logic.tasksForDifficulty(Logic.Difficulty.PESADELO) == 5);
-        check("dificuldade: ele mais rápido no Pesadelo",
+                && Logic.tasksForDifficulty(Logic.Difficulty.MEDIO) == 4
+                && Logic.tasksForDifficulty(Logic.Difficulty.DIFICIL) == 5
+                && Logic.tasksForDifficulty(Logic.Difficulty.PESADELO) == 7);
+        check("dificuldade: ele mais rápido a cada nível",
                 Logic.monsterSpeedFactor(Logic.Difficulty.PESADELO)
-                > Logic.monsterSpeedFactor(Logic.Difficulty.NORMAL)
-                && Logic.monsterSpeedFactor(Logic.Difficulty.NORMAL)
+                > Logic.monsterSpeedFactor(Logic.Difficulty.DIFICIL)
+                && Logic.monsterSpeedFactor(Logic.Difficulty.DIFICIL)
+                > Logic.monsterSpeedFactor(Logic.Difficulty.MEDIO)
+                && Logic.monsterSpeedFactor(Logic.Difficulty.MEDIO)
                 > Logic.monsterSpeedFactor(Logic.Difficulty.FACIL));
         check("dificuldade: ouve melhor no Pesadelo",
                 Logic.monsterHearingFactor(Logic.Difficulty.PESADELO)
@@ -685,7 +746,7 @@ public final class CoreTests {
                 mainSrc.contains("layout.titleColWidthPx")
                 && mainSrc.contains("setSingleLine(true)")
                 && mainSrc.contains("fitTextPx")
-                && mainSrc.contains("versão 0.5.3"));
+                && mainSrc.contains("versão 0.6.0"));
         String soundSrc = new String(java.nio.file.Files.readAllBytes(
                 new File("src/com/davi/naofacabarulho/SoundFx.java").toPath()),
                 "UTF-8");
@@ -711,6 +772,323 @@ public final class CoreTests {
                 gameSrc.contains("menu ? 0.10f")
                 && gameSrc.contains("menuLightning(menuT)")
                 && gameSrc.contains("Sem luz local no monstro do menu"));
+
+        // ---- 0.6.0: reforma das dificuldades (pedido do Davi) ----
+        Logic.Difficulty F = Logic.Difficulty.FACIL;
+        Logic.Difficulty M = Logic.Difficulty.MEDIO;
+        Logic.Difficulty D = Logic.Difficulty.DIFICIL;
+        Logic.Difficulty P = Logic.Difficulty.PESADELO;
+        float walk = Logic.playerSpeed(false, false);
+        float run = Logic.playerSpeed(true, false);
+        float crouch = Logic.playerSpeed(false, true);
+        check("0.6.0: quatro dificuldades com nome e descrição",
+                Logic.Difficulty.values().length == 4
+                && Logic.difficultyName(F).equals("Fácil")
+                && Logic.difficultyName(M).equals("Médio")
+                && Logic.difficultyName(D).equals("Difícil")
+                && Logic.difficultyName(P).equals("Pesadelo")
+                && Logic.difficultyDescription(P).contains("7 missões")
+                && Logic.difficultyDescription(F).contains("setinha sempre"));
+        check("0.6.0: migração Normal->Médio, Pesadelo continua Pesadelo",
+                Logic.migrateDifficultyPref(0, false) == 0
+                && Logic.migrateDifficultyPref(1, false) == 1
+                && Logic.migrateDifficultyPref(2, false) == 3
+                && Logic.migrateDifficultyPref(2, true) == 2
+                && Logic.migrateDifficultyPref(3, true) == 3
+                && Logic.difficultyFromPref(3) == P
+                && Logic.difficultyFromPref(2) == D
+                && mainSrc.contains("diffV2")
+                && mainSrc.contains("migrateDifficultyPref"));
+        check("0.6.0: Fácil ele bem mais lento que andar (" 
+                + Logic.monsterChaseSpeed(F) + " < " + walk + ")",
+                Logic.monsterChaseSpeed(F) < walk - 0.5f
+                && Logic.monsterPatrolSpeed(F) < crouch);
+        check("0.6.0: Médio ele entre andar e correr",
+                Logic.monsterChaseSpeed(M) > walk
+                && Logic.monsterChaseSpeed(M) < run);
+        check("0.6.0: Difícil ele muito mais que andar, quase correndo",
+                Logic.monsterChaseSpeed(D) > walk + 1.0f
+                && Logic.monsterChaseSpeed(D) < run
+                && run - Logic.monsterChaseSpeed(D) < 0.5f);
+        check("0.6.0: Pesadelo ele absurdo, mais rápido que correr",
+                Logic.monsterChaseSpeed(P) > run
+                && Logic.monsterInvestigateSpeed(P) > walk);
+        check("0.6.0: Pesadelo perde o rastro mais cedo (justo)",
+                Logic.monsterLoseTrailSeconds(P)
+                        < Logic.monsterLoseTrailSeconds(D)
+                && Logic.hiddenIsSafe(false) && !Logic.hiddenIsSafe(true));
+        // Audição por voz (sensibilidade do jogador = 1)
+        check("0.6.0: Fácil super surdo (fala média nem sussurro vira)",
+                Logic.classify(16, Logic.monsterHearingFactor(F))
+                        == Logic.Noise.QUIET
+                && Logic.classify(26, Logic.monsterHearingFactor(F))
+                        == Logic.Noise.WHISPER
+                && Logic.classify(50, Logic.monsterHearingFactor(F))
+                        == Logic.Noise.LOUD
+                && Logic.loudHearRange(F) <= 8
+                && Logic.whisperHearRange(F) <= 5);
+        check("0.6.0: Médio ouvidos normais",
+                Logic.classify(13, Logic.monsterHearingFactor(M))
+                        == Logic.Noise.WHISPER
+                && Logic.classify(26, Logic.monsterHearingFactor(M))
+                        == Logic.Noise.LOUD
+                && Logic.classify(7, Logic.monsterHearingFactor(M))
+                        == Logic.Noise.QUIET);
+        check("0.6.0: Difícil ouve muito bem (sussurro fraco de longe)",
+                Logic.classify(7, Logic.monsterHearingFactor(D))
+                        == Logic.Noise.WHISPER
+                && Logic.classify(14, Logic.monsterHearingFactor(D))
+                        == Logic.Noise.LOUD
+                && Logic.whisperHearRange(D) >= 24
+                && Logic.whisperSustainSeconds(D) < Logic.whisperSustainSeconds(M));
+        check("0.6.0: Pesadelo ouve até sussurro mínimo",
+                Logic.classify(6, Logic.monsterHearingFactor(P))
+                        == Logic.Noise.WHISPER
+                && Logic.classify(11, Logic.monsterHearingFactor(P))
+                        == Logic.Noise.LOUD
+                && Logic.whisperHearRange(P) > Logic.whisperHearRange(D));
+        // Passos por postura
+        check("0.6.0: passos no Fácil quase nunca entregam",
+                Logic.stepHearingLevel(F, false, false, 3) == 0
+                && Logic.stepHearingLevel(F, true, false, 6) == 0
+                && Logic.stepHearingLevel(F, true, false, 3) == 1);
+        check("0.6.0: passos no Médio só correr de perto atrai",
+                Logic.stepHearingLevel(M, false, false, 3) == 0
+                && Logic.stepHearingLevel(M, true, false, 8) == 1
+                && Logic.stepHearingLevel(M, true, false, 12) == 0);
+        check("0.6.0: Difícil passo normal já entrega, correr caça",
+                Logic.stepHearingLevel(D, false, false, 10) == 1
+                && Logic.stepHearingLevel(D, true, false, 10) == 2);
+        check("0.6.0: Pesadelo ouve você andando, só agachado é seguro",
+                Logic.stepHearingLevel(P, false, false, 15) == 1
+                && Logic.stepHearingLevel(P, true, false, 15) == 2
+                && Logic.stepHearingLevel(P, false, true, 2) == 0
+                && Logic.stepHearingLevel(D, false, true, 2) == 0
+                && Logic.stepHearingLevel(F, true, true, 2) == 0);
+        check("0.6.0: bot do treino escala com a dificuldade",
+                Logic.botNoiseLevel(F, 18, 5) == 0
+                && Logic.botNoiseLevel(M, 18, 5) == 2
+                && Logic.botNoiseLevel(M, 9, 10) == 1
+                && Logic.botNoiseLevel(P, 9, 15) == 1
+                && Logic.botNoiseLevel(P, 3, 3) == 0);
+        // Escuridão
+        check("0.6.0: Fácil não é escuro (ambiente + luminárias acesas)",
+                Logic.ambientLight(F) > 0.3
+                && Logic.darknessFactor(F) > 2.5
+                && Logic.lampBaseIntensity(F, 0) > 1.0f
+                && Logic.lampBaseIntensity(F, 1) > 1.0f);
+        check("0.6.0: Médio algumas partes escuras",
+                Logic.ambientLight(M) < Logic.ambientLight(F) / 5
+                && Logic.lampBaseIntensity(M, 1) > Logic.lampBaseIntensity(M, 0)
+                && Logic.darknessFactor(M) < Logic.darknessFactor(F));
+        check("0.6.1: Difícil/Pesadelo escuros, mas enxergáveis (luar mínimo)",
+                Logic.ambientLight(D) >= Logic.MIN_VISIBLE_AMBIENT
+                && Logic.ambientLight(P) >= Logic.MIN_VISIBLE_AMBIENT
+                && Logic.ambientLight(D) < Logic.ambientLight(M)
+                && Logic.ambientLight(P) < Logic.ambientLight(D)
+                && Logic.darknessFactor(F) > Logic.darknessFactor(M)
+                && Logic.darknessFactor(M) > Logic.darknessFactor(D)
+                && Logic.darknessFactor(D) > Logic.darknessFactor(P)
+                && Logic.darknessFactor(P) >= 0.4
+                && Logic.lampBaseIntensity(D, 1) < 0.2f
+                && Logic.lampBaseIntensity(P, 1) < 0.1f
+                && gameSrc.contains("uAmbient"));
+        // Orientação
+        check("0.6.0: Fácil setinha sempre + distância + luzinha",
+                Logic.objectiveArrowVisible(F, 0, 10)
+                && Logic.objectiveArrowVisible(F, 7.5, 10)
+                && Logic.objectiveArrowVisible(F, 11.9, 2)
+                && Logic.objectiveArrowShowsDistance(F)
+                && Logic.objectiveGlowVisible(F, 10));
+        check("0.6.0: Médio setinha só de vez em quando, sem distância",
+                Logic.objectiveArrowVisible(M, 1, 10)
+                && !Logic.objectiveArrowVisible(M, 6, 10)
+                && Logic.objectiveArrowVisible(M, 13, 10)
+                && !Logic.objectiveArrowShowsDistance(M)
+                && Logic.objectiveGlowVisible(M, 10));
+        check("0.6.0: Difícil/Pesadelo sem orientação nenhuma",
+                !Logic.objectiveArrowVisible(D, 1, 10)
+                && !Logic.objectiveArrowVisible(P, 1, 10)
+                && !Logic.objectiveGlowVisible(D, 2)
+                && !Logic.objectiveGlowVisible(P, 2)
+                && gameSrc.contains("objectiveArrowVisible")
+                && hudSrc.contains("objectiveArrowVisible"));
+        // Lanterna
+        check("0.6.0: Pesadelo lanterna gasta 2x mais rápido",
+                Math.abs(Logic.flashlightDrainPerSecond(P)
+                        - 2 * Logic.flashlightDrainPerSecond(M)) < 0.001
+                && Logic.flashlightFullSeconds(P) > 100
+                && Logic.flashlightFullSeconds(P)
+                        < Logic.flashlightFullSeconds(M) / 1.9
+                && gameSrc.contains("flashlightDrainPerSecond"));
+        check("0.6.0: baterias suficientes pro Pesadelo (12 pontos)",
+                House.BATTERY_SPOTS.length >= 12
+                && Logic.batteryAfterPickup(10) >= 70);
+        // Assombração
+        check("0.6.0: assombração só no Pesadelo",
+                Logic.hauntingEnabled(P) && !Logic.hauntingEnabled(D)
+                && !Logic.hauntingEnabled(M) && !Logic.hauntingEnabled(F)
+                && gameSrc.contains("updateHaunting")
+                && gameSrc.contains("SPIRIT_CROSSING")
+                && gameSrc.contains("WALLS_BREATHING")
+                && gameSrc.contains("NOTE_CHANGES"));
+        boolean hauntOk = true;
+        Random hrnd = new Random(7);
+        Logic.HauntEvent last = null;
+        for (int i = 0; i < 500; i++) {
+            Logic.HauntEvent e = Logic.pickHauntEvent(hrnd, last, 10);
+            if (e == last) hauntOk = false;
+            if (e == Logic.HauntEvent.JUMPSCARE) hauntOk = false; // cedo demais
+            last = e;
+        }
+        check("0.6.0: eventos não repetem e jumpscare respeita o intervalo",
+                hauntOk
+                && Logic.HAUNT_INTERVAL_MIN >= 12
+                && Logic.HAUNT_JUMPSCARE_MIN_GAP >= 60
+                && Logic.HauntEvent.values().length >= 7);
+        check("0.6.0: seleção das 4 dificuldades nas Configurações e no JOGAR",
+                mainSrc.contains("difficultyRow(diffBtns")
+                && mainSrc.contains("difficultyRow(modeDiffBtns")
+                && mainSrc.contains("difficultyDescription")
+                && mainSrc.contains("No multiplayer vale o Médio"));
+        check("0.6.0: multiplayer fixo no Médio (justo/sincronizado)",
+                gameSrc.contains("isMultiplayer() ? Logic.Difficulty.MEDIO")
+                && gameSrc.contains("tasksForDifficulty(effDiff())"));
+
+        // ---- 0.6.1: ajuste de escuridão (Davi: dava pra passar,
+        // o problema era enxergar) ----
+        check("0.6.1: ordem de escuridão Fácil > Médio > Difícil > Pesadelo",
+                Logic.ambientLight(F) > Logic.ambientLight(M)
+                && Logic.ambientLight(M) > Logic.ambientLight(D)
+                && Logic.ambientLight(D) > Logic.ambientLight(P)
+                && Logic.candleIntensityScale(D) > Logic.candleIntensityScale(P)
+                && Logic.candleIntensityScale(P) >= 1.0f);
+        check("0.6.1: lanterna maior/mais forte + spill de penumbra",
+                Logic.flashlightCone(1.0) > 1.4
+                && Logic.flashlightCone(0.90) > 0.3
+                && Logic.flashlightSpill(0.6) > 0.02
+                && Logic.flashlightSpill(0.6) < Logic.flashlightCone(0.95)
+                && Logic.flashlightSpill(0.0) == 0.0
+                && gameSrc.contains("spill=smoothstep(0.35,0.85,aimDot)"));
+        check("0.6.1: brilho padrão 50 = fator 1, slider salva e aplica",
+                Math.abs(Logic.brightnessFactor(50) - 1.0) < 0.001
+                && Logic.brightnessFactor(0) < 1.0
+                && Logic.brightnessFactor(100) > 1.4
+                && Logic.brightnessFactor(-5) == Logic.brightnessFactor(0)
+                && Logic.brightnessFactor(500) == Logic.brightnessFactor(100)
+                && mainSrc.contains("putInt(\"brightness\"")
+                && mainSrc.contains("setBrightnessPref")
+                && gameSrc.contains("uBrightness")
+                && gameSrc.contains("menu ? 1f : brightness"));
+        check("0.6.1: adaptação dos olhos sobe no escuro, só no breu",
+                Logic.eyeAdaptation(0) == 0.0
+                && Logic.eyeAdaptation(3) > 0.3
+                && Logic.eyeAdaptation(6) >= 0.99
+                && Logic.eyeAdaptAmbientBoost(D) > Logic.eyeAdaptAmbientBoost(P)
+                && Logic.eyeAdaptAmbientBoost(P) > 0
+                && Logic.eyeAdaptAmbientBoost(M) == 0.0
+                && Logic.eyeAdaptAmbientBoost(F) == 0.0
+                && gameSrc.contains("darkSeconds"));
+        check("0.6.1: balanceamento aprovado intocado (velocidade/missões/2x)",
+                Logic.monsterChaseSpeed(P) > 3.9
+                && Logic.tasksForDifficulty(P) == 7
+                && Math.abs(Logic.flashlightDrainPerSecond(P)
+                        - 2 * Logic.flashlightDrainPerSecond(D)) < 0.001);
+
+
+        // ---- 0.6.2: monstro bugado com jogador parado na parede ----
+        // Cenário do print: Pesadelo, agachado, silêncio, ele na frente
+        // de braços abertos sem capturar nem ir embora.
+        double printCase = simulateChase(-8.1f, 0.15f, -11.3f, 0.15f,
+                Logic.Difficulty.PESADELO, true);
+        check("0.6.2: cenário do print resolve (captura/agarra) em "
+                + String.format("%.1f", printCase) + "s",
+                printCase >= 0 && printCase < 12);
+        // Varredura: jogador parado encostado em parede/móvel, monstro
+        // perseguindo de 8 direções, nas 4 dificuldades (em pé e
+        // agachado é a mesma posição; postura não muda a navegação).
+        int sweepTotal = 0, sweepStuck = 0;
+        double sweepWorst = 0;
+        for (Logic.Difficulty diff : Logic.Difficulty.values()) {
+            for (float px = -12.6f; px <= 12.6f; px += 0.65f) {
+                for (float pz = -9.6f; pz <= 9.6f; pz += 0.65f) {
+                    if (!Logic.pointFree(px, pz, 0.32f, House.COLLISION)) continue;
+                    boolean nearWall = false;
+                    for (Logic.Box b : House.COLLISION) {
+                        float dx = Math.max(b.minX - px, Math.max(0, px - b.maxX));
+                        float dz = Math.max(b.minZ - pz, Math.max(0, pz - b.maxZ));
+                        if (Math.hypot(dx, dz) < 0.45) nearWall = true;
+                    }
+                    if (!nearWall) continue;
+                    for (int dir = 0; dir < 8; dir++) {
+                        double ang = dir * Math.PI / 4;
+                        float smx = px + (float) Math.cos(ang) * 3.2f;
+                        float smz = pz + (float) Math.sin(ang) * 3.2f;
+                        if (smx < -12.6 || smx > 12.6 || smz < -9.6 || smz > 9.6
+                                || !Logic.pointFree(smx, smz, 0.34f, House.COLLISION)
+                                || Logic.segmentBlocked(smx, smz, px, pz,
+                                        House.LOS_BLOCKERS)) {
+                            continue;
+                        }
+                        sweepTotal++;
+                        double t = simulateChase(smx, smz, px, pz, diff, true);
+                        if (t < 0) sweepStuck++;
+                        else sweepWorst = Math.max(sweepWorst, t);
+                    }
+                }
+            }
+        }
+        check("0.6.2: jogador parado na parede nunca trava o monstro ("
+                + sweepTotal + " cenários, pior " 
+                + String.format("%.1f", sweepWorst) + "s)",
+                sweepTotal > 400 && sweepStuck == 0);
+        // Investigando sem saber onde ele está: desiste/chega, não trava.
+        double giveUp = simulateChase(-8.1f, 0.15f, -11.3f, 0.15f,
+                Logic.Difficulty.PESADELO, false);
+        check("0.6.2: sem agarrar, ele desiste e volta a patrulhar ("
+                + String.format("%.1f", giveUp) + "s)",
+                giveUp >= 0 && giveUp < 15);
+        // Rota em grade contorna móvel até perto do alvo encostado.
+        List<float[]> grid = Logic.gridPath(-8.1f, 0.15f, -11.3f, 0.15f,
+                Logic.MONSTER_RADIUS * 0.94f, House.COLLISION,
+                House.MIN_X, House.MAX_X, House.MIN_Z, House.YARD_MAX_Z);
+        boolean gridFree = !grid.isEmpty();
+        for (float[] pt : grid) {
+            if (!Logic.pointFree(pt[0], pt[1], 0.30f, House.COLLISION)) {
+                gridFree = false;
+            }
+        }
+        float[] gridLast = grid.isEmpty() ? new float[]{0, 0}
+                : grid.get(grid.size() - 1);
+        check("0.6.2: grade contorna o móvel e chega perto do canto",
+                gridFree && Math.hypot(gridLast[0] + 11.3, gridLast[1] - 0.15)
+                        <= Logic.MONSTER_GRAB_RADIUS);
+        check("0.6.2: captura alcançável no canto, agarrar só de perto",
+                Logic.MONSTER_CAPTURE_RADIUS > 0.85f
+                && Logic.MONSTER_CAPTURE_RADIUS < 1.1f
+                && Logic.MONSTER_GRAB_RADIUS > Logic.MONSTER_CAPTURE_RADIUS
+                && Logic.MONSTER_GRAB_RADIUS <= 1.6f);
+        check("0.6.2: esconderijo seguro continua seguro",
+                Logic.hiddenIsSafe(false) && !Logic.hiddenIsSafe(true)
+                && gameSrc.contains("boolean safeHidden = hidden"
+                        + " && Logic.hiddenIsSafe(monsterSawEnter)"));
+        check("0.6.2: rota não recalcula todo frame; bot usa a mesma navegação",
+                gameSrc.contains("dist(monsterTargetX, monsterTargetZ, px, pz) > 0.85f")
+                && gameSrc.contains("stepMonster(dt, speed, canGrab)")
+                && gameSrc.contains("monsterGiveUpTime")
+                && gameSrc.contains("playerStillTime > 0.7"));
+        // Animação nunca congela em pose estranha.
+        check("0.6.2: braços agarrando se mexem no tempo (sem T-pose fixa)",
+                Math.abs(Logic.monsterArmTilt(true, false, false, 0, 0.2, 1)
+                        - Logic.monsterArmTilt(true, false, false, 0, 0.9, 1)) > 0.1
+                && Math.abs(Logic.monsterArmTilt(false, true, false, 0, 0.2, -1)
+                        - Logic.monsterArmTilt(false, true, false, 0, 1.4, -1)) > 0.05);
+        check("0.6.2: ritmo de animação avança parado e andando",
+                Logic.monsterAnimRate(true, 0) > 0
+                && Logic.monsterAnimRate(false, 0) > 0
+                && Logic.monsterAnimRate(true, 4.25)
+                        > Logic.monsterAnimRate(true, 0)
+                && gameSrc.contains("Logic.monsterArmTilt(chase,"));
 
         System.out.println("\n" + passed + " passaram, " + failed + " falharam (simulados)");
         if (failed > 0) System.exit(1);
