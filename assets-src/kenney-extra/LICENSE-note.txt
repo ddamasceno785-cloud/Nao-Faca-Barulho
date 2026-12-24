@@ -1,0 +1,5 @@
+Modelos GLB dos kits Kenney (Furniture Kit / Prototype Kit, kenney.nl),
+obtidos pelo espelho codepawl/kenney-glb no Hugging Face em 2026-12-24:
+https://huggingface.co/datasets/codepawl/kenney-glb
+O dataset declara licenca CC0 1.0 para os kits do Kenney.
+Ver CREDITOS.md na raiz do projeto.

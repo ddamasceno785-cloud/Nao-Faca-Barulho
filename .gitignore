@@ -1,0 +1,22 @@
+# Build outputs
+build/
+*.apk
+*.aab
+*.dex
+*.class
+
+# Chaves de assinatura e segredos — nunca publicar
+*.keystore
+*.jks
+*.pem
+*.key
+*.pass
+.keys/
+keystore.properties
+local.properties
+
+# IDE / sistema
+.idea/
+*.iml
+.gradle/
+.DS_Store

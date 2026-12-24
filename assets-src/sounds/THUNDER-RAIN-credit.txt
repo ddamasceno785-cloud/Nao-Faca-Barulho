@@ -1,0 +1,63 @@
+Trovão e chuva — Não Faça Barulho
+==================================
+Baixados em 2026-12-24 do OpenGameArt. Licença conferida na página de cada
+som no OpenGameArt (campo "License(s): CC0"). Nenhum dos dois é procedural;
+são gravações reais CC0.
+
+1) TROVÃO -> res/raw/thunder.mp3
+--------------------------------
+Nome do som: Rain + Long Thunder
+Autor: WuxiaScrub
+Página: https://opengameart.org/content/rain-long-thunder
+Licença exata: CC0 (Creative Commons Zero 1.0 Universal / domínio público)
+  http://creativecommons.org/publicdomain/zero/1.0/legalcode
+  Aviso na página: "No need to credit; use as desired."
+  Descrição na página: "Natural rain sound with loud/long thunder at
+  20 second mark" (o estrondo começa por volta de 21,4 s do arquivo).
+Arquivo original baixado: rain-thunder.ogg (875.624 bytes, 44,37 s,
+  Vorbis estéreo 44,1 kHz), de
+  https://opengameart.org/sites/default/files/rain-thunder.ogg
+Salvo como: assets-src/sounds/thunder_rain-long-thunder.ogg
+  SHA-256: 9499fd1aefa3b5d8ba3764ea46d15c00ab449be7e19c029290a1f52228f1434c
+Conversão (ffmpeg): trecho 21,15 s a 28,65 s (7,5 s: ~0,25 s de chuva antes
+  do estrondo + estrondo e rolamento), mono 44,1 kHz, volume 1.1, fade-in
+  de 0,05 s, fade-out de 2,5 s começando aos 5,0 s, limiter em 0,89
+  (sem auto-level), MP3 80 kbps.
+  ffmpeg -i thunder_rain-long-thunder.ogg -ac 1 -ar 44100 \
+    -af "atrim=21.15:28.65,asetpts=PTS-STARTPTS,volume=1.1,afade=t=in:st=0:d=0.05,afade=t=out:st=5.0:d=2.5,alimiter=limit=0.89:level=disabled,aformat=sample_fmts=s16:channel_layouts=mono" \
+    -codec:a libmp3lame -b:a 80k res/raw/thunder.mp3
+Resultado (ffprobe/volumedetect): 7,500 s, 75.800 bytes, MP3 mono
+  44,1 kHz ~80 kbps, pico -2,1 dB (sem clipar), volume médio -17,4 dB.
+
+2) CHUVA (loop) -> res/raw/rain.mp3
+-----------------------------------
+Nome do som: Rain (loopable)
+Autor: Ylmir
+Página: https://opengameart.org/content/rain-loopable
+Licença exata: CC0 (Creative Commons Zero 1.0 Universal / domínio público)
+  http://creativecommons.org/publicdomain/zero/1.0/legalcode
+  Descrição na página: quatro chuvas "loopable" de 25 a 45 s gravadas com
+  um microfone mono na janela do autor.
+Arquivo original baixado: "Rain OGG.zip" (2.736.596 bytes; contém
+  1.ogg, 2.ogg, 3.ogg e 4.ogg), de
+  https://opengameart.org/sites/default/files/Rain%20OGG.zip
+  SHA-256 do ZIP: e68f3e1c77493cf43bec84cebff5043bff6be9ce16d59b24caa988cd460aa75b
+Faixa usada: 3.ogg do ZIP (913.769 bytes, 45,0 s, Vorbis estéreo
+  44,1 kHz; a de nível mais estável das quatro).
+Salva como: assets-src/sounds/rain_rain-loopable-3.ogg
+  SHA-256: 73a0f5ef19ed9f64599c0425b1fb52d857acfc42c0fd5eab85c4577ace18f0ed
+Conversão (ffmpeg): trecho 2 s a 24 s da faixa, mono 44,1 kHz, passa-baixa
+  em 7 kHz (chuva mais abafada, como ouvida de dentro da casa), volume 1.9,
+  loop de 20 s com crossfade de 2 s (a cauda de 20-22 s do trecho some em
+  fade-out sobre os 2 primeiros segundos do loop, para loopar sem clique),
+  limiter em 0,8 (sem auto-level), MP3 64 kbps.
+  ffmpeg -i rain_rain-loopable-3.ogg -ac 1 -ar 44100 \
+    -filter_complex "[0:a]atrim=2:24,asetpts=PTS-STARTPTS,lowpass=f=7000,volume=1.9[a];[a]asplit[x][y];[x]atrim=0:20,asetpts=PTS-STARTPTS[main];[y]atrim=20:22,asetpts=PTS-STARTPTS,afade=t=out:st=0:d=2[tail];[main][tail]amix=inputs=2:duration=first:dropout_transition=0:normalize=0,alimiter=limit=0.8:level=disabled,aformat=sample_fmts=s16:channel_layouts=mono[out]" \
+    -map "[out]" -codec:a libmp3lame -b:a 64k res/raw/rain.mp3
+Resultado (ffprobe/volumedetect): 20,000 s, 160.540 bytes, MP3 mono
+  44,1 kHz ~64 kbps, pico -6,2 dB, volume médio -24,6 dB
+  (moderado-baixo, para rodar em loop por baixo do jogo).
+
+Nota técnica: o "aformat=sample_fmts=s16" no fim das cadeias é necessário
+neste ffmpeg: sem ele, o caminho float -> libmp3lame sai ~3 dB mais alto e
+o trovão clipava em 0 dB. Com ele, os picos acima são os reais.
