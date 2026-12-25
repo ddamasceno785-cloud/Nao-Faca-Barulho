@@ -131,9 +131,13 @@ public final class CoreTests {
         float speed = Logic.monsterChaseSpeed(diff);
         for (int f = 0; f < 24 * 20; f++) {
             double d = Math.hypot(px - mx, pz - mz);
-            if (canGrab && d < Logic.MONSTER_CAPTURE_RADIUS) return f * dt;
-            boolean los = d < 7.5 && !Logic.segmentBlocked(mx, mz, px, pz,
+            boolean wallClear = !Logic.segmentBlocked(mx, mz, px, pz,
                     House.LOS_BLOCKERS);
+            // Perseguindo, ele encara o alvo: alcance do braço vale.
+            if (Logic.monsterCaptureCheck(d, false, wallClear, canGrab, 1.0)) {
+                return f * dt;
+            }
+            boolean los = wallClear && d < 7.5;
             boolean grab = canGrab && (los || d < Logic.MONSTER_GRAB_RADIUS);
             Logic.NavResult r = nav.step(dt, mx, mz, speed, House.COLLISION,
                     House.MIN_X, House.MAX_X, House.MIN_Z, House.YARD_MAX_Z,
@@ -1064,9 +1068,10 @@ public final class CoreTests {
                 gridFree && Math.hypot(gridLast[0] + 11.3, gridLast[1] - 0.15)
                         <= Logic.MONSTER_GRAB_RADIUS);
         check("0.6.2: captura alcançável no canto, agarrar só de perto",
-                Logic.MONSTER_CAPTURE_RADIUS > 0.85f
-                && Logic.MONSTER_CAPTURE_RADIUS < 1.1f
-                && Logic.MONSTER_GRAB_RADIUS > Logic.MONSTER_CAPTURE_RADIUS
+                Logic.MONSTER_CAPTURE_RADIUS > 1.05f
+                && Logic.MONSTER_CAPTURE_RADIUS < 1.25f
+                && Logic.MONSTER_ARM_REACH > Logic.MONSTER_CAPTURE_RADIUS
+                && Logic.MONSTER_GRAB_RADIUS > Logic.MONSTER_ARM_REACH
                 && Logic.MONSTER_GRAB_RADIUS <= 1.6f);
         check("0.6.2: esconderijo seguro continua seguro",
                 Logic.hiddenIsSafe(false) && !Logic.hiddenIsSafe(true)
@@ -1089,6 +1094,220 @@ public final class CoreTests {
                 && Logic.monsterAnimRate(true, 4.25)
                         > Logic.monsterAnimRate(true, 0)
                 && gameSrc.contains("Logic.monsterArmTilt(chase,"));
+
+        // ---- 0.6.3: os 5 bugs dos prints do Davi ----
+        // 1) Monstro não atacava: contato captura em qualquer estado;
+        // braço alcança em perseguição olhando; parede/esconderijo seguro protegem.
+        check("0.6.3: encostado captura mesmo em patrulha, de costas",
+                Logic.monsterCaptureCheck(1.10, false, true, false, -1.0)
+                && Logic.monsterCaptureCheck(Logic.MONSTER_CAPTURE_RADIUS,
+                        false, true, false, 0.0));
+        check("0.6.3: perseguição alcança com o braço (1,35 m olhando)",
+                Logic.monsterCaptureCheck(1.35, false, true, true, 0.9)
+                && !Logic.monsterCaptureCheck(1.35, false, true, false, 0.9)
+                && !Logic.monsterCaptureCheck(1.35, false, true, true, -0.5)
+                && !Logic.monsterCaptureCheck(1.60, false, true, true, 1.0));
+        check("0.6.3: captura não atravessa parede nem esconderijo seguro",
+                !Logic.monsterCaptureCheck(0.60, false, false, true, 1.0)
+                && !Logic.monsterCaptureCheck(0.60, true, true, true, 1.0)
+                && gameSrc.contains("Logic.monsterCaptureCheck(monsterDist"));
+        // 2) Telepatia: visão com cone/alcance/parede; lanterna só com linha livre.
+        double detectD = Logic.detectionRange(false, false, true, D);
+        check("0.6.3: de costas ele não vê jogador silencioso",
+                !Logic.monsterCanSee(3.0, -1.0, detectD, true, false, true)
+                && !Logic.monsterCanSee(3.0, 0.0, detectD, true, false, false)
+                && Logic.monsterCanSee(3.0, 0.9, detectD, true, false, false));
+        check("0.6.3: parede bloqueia visão mesmo com lanterna acesa",
+                !Logic.monsterCanSee(2.0, 1.0, detectD, false, false, true)
+                && Logic.monsterCanSee(3.0, 0.10, detectD, true, false, true)
+                && !Logic.monsterCanSee(9.0, 1.0, detectD, true, false, true)
+                && !Logic.monsterCanSee(2.0, 1.0, detectD, true, true, true));
+        check("0.6.3: desconfiança visual confirma de perto, hesita na borda",
+                Logic.sightSuspicionRate(1.5, detectD, true, false, false)
+                        > Logic.sightSuspicionRate(5.5, detectD, false, false, true)
+                && gameSrc.contains("sightSuspicion")
+                && gameSrc.contains("lastKnownX"));
+        float[] heardFar = Logic.heardPoint(0f, 0f, 12f, 0f, false, 0.8);
+        float[] heardNear = Logic.heardPoint(0f, 0f, 2f, 0f, false, 0.8);
+        check("0.6.3: barulho longe dá área aproximada, não GPS exato",
+                Math.hypot(heardFar[0] - 12, heardFar[1]) > 3.0
+                && heardNear[0] == 2f && heardNear[1] == 0f
+                && gameSrc.contains("Logic.heardPoint(mx, mz, px, pz"));
+        boolean interactOk = true;
+        for (Logic.Difficulty diff : Logic.Difficulty.values()) {
+            double f = Logic.monsterHearingFactor(diff);
+            if (Logic.classify(Logic.simInteractNoise(false), f) == Logic.Noise.LOUD) {
+                interactOk = false;
+            }
+            if (Logic.classify(Logic.simInteractNoise(true), f) == Logic.Noise.LOUD) {
+                interactOk = false;
+            }
+        }
+        check("0.6.3: interagir sem mic não é grito (não caça da casa toda)",
+                interactOk
+                && Logic.simNoiseFor(false, false, false) == 0
+                && Logic.simNoiseFor(false, true, true) < 4
+                && gameSrc.contains("Logic.simInteractNoise(crouched)"));
+        // Simulação longa anti-telepatia: jogador agachado, lanterna
+        // apagada e em silêncio em vários cômodos; patrulha sorteia
+        // cômodos sem olhar pro jogador. Perseguição só pode nascer
+        // de visão real (cone+alcance+parede) — nunca do nada.
+        float[][] silentSpots = {
+            {-12.3f, 4.3f}, {-3.25f, -8.6f}, {5.6f, 2.4f},
+            {12.3f, 8.2f}, {-11.8f, -8.8f}, {10.8f, 16.6f},
+        };
+        int telepathy = 0, silentChases = 0, silentSeeChases = 0;
+        for (int si = 0; si < silentSpots.length; si++) {
+            float spx = silentSpots[si][0], spz = silentSpots[si][1];
+            float smx = House.MONSTER_X, smz = House.MONSTER_Z, smYaw = 0f;
+            Logic.MonsterNav nav = new Logic.MonsterNav();
+            Random srnd = new Random(1000 + si);
+            int mode = 0; // 0 patrulha, 1 investiga, 2 persegue
+            double suspicion = 0, lose = 0, wait = 0;
+            int patrolNode = -1;
+            double sdt = 1.0 / 20.0;
+            for (int f = 0; f < 20 * 180; f++) {
+                double sd = Math.hypot(spx - smx, spz - smz);
+                boolean wallClear = !Logic.segmentBlocked(smx, smz, spx, spz,
+                        House.LOS_BLOCKERS);
+                double facing = Logic.monsterFacingDot(smx, smz, smYaw, spx, spz);
+                double detect = Logic.detectionRange(false, true, false, D);
+                boolean sees = Logic.monsterCanSee(sd, facing, detect,
+                        wallClear, false, false);
+                if (sees) {
+                    suspicion += sdt * Logic.sightSuspicionRate(sd, detect,
+                            false, false, true);
+                    if (suspicion >= 1.0 && mode != 2) {
+                        mode = 2; silentChases++; silentSeeChases++;
+                        nav.setRoute(nodeRoute(smx, smz, spx, spz), spx, spz, smx, smz);
+                        lose = 0;
+                    }
+                } else {
+                    suspicion = Math.max(0, suspicion - sdt * 0.55);
+                }
+                float speed = mode == 2 ? Logic.monsterChaseSpeed(D)
+                        : mode == 1 ? Logic.monsterInvestigateSpeed(D)
+                        : Logic.monsterPatrolSpeed(D);
+                if (mode == 2) {
+                    lose += sdt;
+                    if (sees && suspicion >= 1.0) lose = 0;
+                    else if (lose > Logic.monsterLoseTrailSeconds(D)) {
+                        mode = 1; wait = 0; suspicion = 0;
+                    }
+                    if (Logic.monsterCaptureCheck(sd, false, wallClear, true, facing)) {
+                        break; // viu de verdade e pegou: justo
+                    }
+                } else if (mode == 1 && nav.isEmpty()) {
+                    wait += sdt;
+                    if (wait > 2.5) mode = 0;
+                } else if (mode == 0 && nav.isEmpty()) {
+                    int node;
+                    do { node = srnd.nextInt(House.NODES.length); }
+                    while (node == patrolNode);
+                    patrolNode = node;
+                    float tx = House.NODES[node][0], tz = House.NODES[node][1];
+                    if (Math.hypot(tx - spx, tz - spz) < 0.01) telepathy++;
+                    nav.setRoute(nodeRoute(smx, smz, tx, tz), tx, tz, smx, smz);
+                }
+                Logic.NavResult r = nav.step(sdt, smx, smz, speed,
+                        House.COLLISION, House.MIN_X, House.MAX_X,
+                        House.MIN_Z, House.YARD_MAX_Z, false);
+                smx = r.x; smz = r.z;
+                if (r.moving && (r.dirX != 0 || r.dirZ != 0)) {
+                    smYaw = (float) Math.atan2(-r.dirX, -r.dirZ);
+                }
+                if (mode == 2 && !sees && suspicion < 1.0 && lose > 6.5) {
+                    telepathy++; // perseguiu sem ver/ouvir além do rastro
+                    break;
+                }
+            }
+        }
+        check("0.6.3: silêncio longo em 6 cômodos sem telepatia (perseguições só vendo: "
+                + silentSeeChases + "/" + silentChases + ")",
+                telepathy == 0 && silentChases == silentSeeChases);
+        // E fazendo barulho ele vem: último ponto ouvido vira alvo.
+        double noiseCase = simulateChase(House.MONSTER_X, House.MONSTER_Z,
+                House.SPAWN_X, House.SPAWN_Z, D, true);
+        check("0.6.3: fazendo barulho ele vem até o ponto ouvido ("
+                + String.format("%.1f", noiseCase) + "s)",
+                noiseCase >= 0 && noiseCase < 20);
+        // 3) Mapa quebrado no gráfico baixo: chunk parcialmente visível
+        // nunca some; só bloco inteiro atrás/longe é cortado.
+        check("0.6.3: estrutura parcialmente visível não some no Leve",
+                Logic.staticChunkVisible(0f, 0f, 0f, -1f, -6.5f, 0f, -3.35f, 3.35f, 0)
+                && Logic.staticChunkVisible(-9f, 6.7f, 1f, 0f, -6.5f, 0f, 3.35f, 10f, 0)
+                && Logic.staticChunkVisible(6.0f, -6.7f, 1f, 0f, 6.5f, 13f, -10f, -3.35f, 0));
+        check("0.6.3: culling só corta bloco inteiro atrás ou longe demais",
+                !Logic.staticChunkVisible(0f, 0f, 0f, -1f, -3f, 3f, 6f, 12f, 0)
+                && !Logic.staticChunkVisible(-12f, 9f, 0f, -1f, 6.5f, 13f, -10f, -3.35f, 0)
+                && gameSrc.contains("Logic.staticChunkVisible(camX, camZ")
+                && !gameSrc.contains("dot < -0.55f) continue; // atrás da câmera: nem desenha"));
+        check("0.6.3: governador e pisos de culling sem apagar o mapa",
+                Logic.governedQuality(1, 24, true) == 1
+                && Logic.governedQuality(2, 24, true) == 1
+                && Logic.governedQuality(1, 18, true) == 0
+                && Logic.governedQuality(1, 42, true) == 2
+                && Logic.modelCullDistance(0) >= 11.0f
+                && Logic.detailCullDistance(0) >= 7.5f);
+        // 4) Elementos voando: ancoragem automática.
+        boolean notesAnchored = true;
+        for (float[] n : House.NOTES) {
+            double best = 1e9;
+            for (Logic.Box b : House.LOS_BLOCKERS) {
+                double dx = Math.max(b.minX - n[0], Math.max(0, n[0] - b.maxX));
+                double dz = Math.max(b.minZ - n[1], Math.max(0, n[1] - b.maxZ));
+                best = Math.min(best, Math.hypot(dx, dz));
+            }
+            if (best > 0.14) notesAnchored = false;
+            if (Math.abs(n[0] - 8.1f) < 0.6 && n[1] > 14.0 && n[1] < 16.4) {
+                notesAnchored = false; // vão da abertura do galpão
+            }
+        }
+        boolean photosAnchored = true;
+        for (House.Spot ph : House.PHOTO_SPOTS) {
+            double best = 1e9;
+            for (Logic.Box b : House.LOS_BLOCKERS) {
+                double dx = Math.max(b.minX - ph.x, Math.max(0, ph.x - b.maxX));
+                double dz = Math.max(b.minZ - ph.z, Math.max(0, ph.z - b.maxZ));
+                best = Math.min(best, Math.hypot(dx, dz));
+            }
+            if (best > 0.14 || ph.y < 1.4f || ph.y > 1.9f) photosAnchored = false;
+        }
+        check("0.6.3: bilhetes e fotos encostados em parede, fora de vão de porta",
+                notesAnchored && photosAnchored);
+        boolean itemsAnchored = true;
+        House.Spot[][] anchoredSets = {House.KEY_SPOTS, House.FUSE_SPOTS,
+            House.BATTERY_SPOTS, House.PAGE_SPOTS, House.YARD_PAGE_SPOTS,
+            House.CAN_SPOTS};
+        for (House.Spot[] set : anchoredSets) {
+            for (House.Spot sp : set) {
+                if (sp.y < 0.03f || sp.y > 1.25f) itemsAnchored = false;
+                if (sp.x < House.MIN_X || sp.x > House.MAX_X
+                        || sp.z < House.MIN_Z || sp.z > House.YARD_MAX_Z) {
+                    itemsAnchored = false;
+                }
+                if (!canReachInteract(sp.x, sp.z)) itemsAnchored = false;
+            }
+        }
+        check("0.6.3: chave/fusível/bateria/página/lata apoiados e alcançáveis",
+                itemsAnchored
+                && !gameSrc.contains("float bobY")
+                && !gameSrc.contains("float spin")
+                && gameSrc.contains("House.PAGE_SPOTS[i].y"));
+        // 5) Baixa resolução: detalhe contínuo, tonemap, MSAA, sem teto de 30ms.
+        check("0.6.3: shader com detalhe contínuo e cor sem estourar",
+                gameSrc.contains("vnoise(suv*36.0)")
+                && gameSrc.contains("col=col/(1.0+col*0.42)*1.18")
+                && !gameSrc.contains("hash(floor(vPos*14.0))")
+                && gameSrc.contains("EGL_SAMPLES, 2")
+                && gameSrc.contains("Thread.sleep(17 - frameMs)"));
+        String houseSrc = new String(java.nio.file.Files.readAllBytes(
+                new File("src/com/davi/naofacabarulho/House.java").toPath()),
+                "UTF-8");
+        check("0.6.3: bilhete/janela/disjuntor sem brilho estourado",
+                houseSrc.contains("0.62f, 0.58f, 0.48f, 0.045f")
+                && houseSrc.contains("0.16f, 0.23f, 0.34f, 0.12f")
+                && houseSrc.contains("0.20f, 0.22f, 0.24f, 0.015f"));
 
         System.out.println("\n" + passed + " passaram, " + failed + " falharam (simulados)");
         if (failed > 0) System.exit(1);

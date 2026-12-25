@@ -43,6 +43,23 @@ Recursos principais:
   qualidade gráfica com ajuste automático de desempenho e controles
   padrão dos jogos mobile atuais (joystick grande e botões circulares).
 
+## Novidades da v0.6.3
+
+Versão de correção, a partir de testes no aparelho:
+
+- A entidade agora **ataca no contato**: encostou em você caçando,
+  capturou — em pé, agachado, andando ou encurralado. Parede no meio
+  e esconderijo sem ser visto entrar continuam protegendo.
+- Fim da perseguição injusta: ela tem **cone de visão** de verdade e
+  só persegue quem viu ou ouviu. Em silêncio e fora da vista, ela
+  procura no último ponto conhecido e desiste.
+- O mapa **não quebra mais no gráfico baixo**: parede, chão, teto e
+  porta nunca somem da frente do jogador.
+- Bilhetes, interruptores, fotos e itens ficam **ancorados** em
+  parede, móvel ou chão, sem flutuar nem brilhar como placa.
+- Mapa mais nítido, cores controladas sem estourar e teto de FPS
+  mais alto, mantendo o ajuste automático de desempenho.
+
 ## Dificuldades
 
 A dificuldade é escolhida nas configurações ou ao iniciar a

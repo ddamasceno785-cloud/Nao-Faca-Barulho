@@ -58,9 +58,18 @@ public final class House {
     }
     public static final List<ModelPlace> PLACEMENTS = new ArrayList<>();
 
+    /**
+     * Ponto de interagível ancorado (0.6.3): y é a altura do centro do
+     * desenho sobre a superfície (móvel/chão/parede) e rotY a orientação
+     * da parede quando ele fica pendurado. Nada flutua girando no ar.
+     */
     public static final class Spot {
-        public final float x, z; public final String room;
-        public Spot(float x, float z, String room) { this.x = x; this.z = z; this.room = room; }
+        public final float x, y, z, rotY; public final String room;
+        public Spot(float x, float z, String room) { this(x, 0.9f, z, 0f, room); }
+        public Spot(float x, float y, float z, String room) { this(x, y, z, 0f, room); }
+        public Spot(float x, float y, float z, float rotY, String room) {
+            this.x = x; this.y = y; this.z = z; this.rotY = rotY; this.room = room;
+        }
     }
 
     /** Esconderijo: posição escondido + posição ao sair. */
@@ -86,45 +95,45 @@ public final class House {
     };
 
     public static final Spot[] KEY_SPOTS = {
-        new Spot(-12.3f, -6.9f, "quarto do fundo"),
-        new Spot(-4.6f, 9.15f, "cozinha"),
-        new Spot(3.25f, 7.3f, "sala de jantar"),
-        new Spot(4.9f, -1.15f, "biblioteca"),
-        new Spot(-11.7f, 1.7f, "quarto da criança"),
-        new Spot(2.5f, -9.15f, "despensa"),
-        new Spot(10.4f, 16.9f, "galpão do quintal"),
-        new Spot(-11.4f, 13.2f, "quintal"),
+        new Spot(-12.3f, 0.82f, -6.9f, "quarto do fundo"),   // criado-mudo
+        new Spot(-4.6f, 1.02f, 9.15f, "cozinha"),            // bancada
+        new Spot(3.25f, 0.88f, 7.3f, "sala de jantar"),      // mesa
+        new Spot(4.9f, 0.86f, -1.15f, "biblioteca"),         // escrivaninha
+        new Spot(-11.7f, 0.18f, 1.7f, "quarto da criança"),  // tapete
+        new Spot(2.5f, 0.55f, -9.15f, "despensa"),           // prateleira baixa
+        new Spot(10.4f, 0.62f, 16.9f, "galpão do quintal"),  // bancada
+        new Spot(-11.4f, 0.14f, 13.2f, "quintal"),           // grama
     };
     public static final Spot[] FUSE_SPOTS = {
-        new Spot(-11.2f, 9.15f, "sala de estar"),
-        new Spot(8.3f, -2.85f, "escritório"),
-        new Spot(9.3f, 9.0f, "área de serviço"),
-        new Spot(-4.6f, 2.85f, "corredor"),
-        new Spot(-6.2f, 17.6f, "quintal"),
+        new Spot(-11.2f, 0.62f, 9.15f, "sala de estar"),  // aparador
+        new Spot(8.3f, 0.88f, -2.85f, "escritório"),      // mesa
+        new Spot(9.3f, 0.95f, 9.0f, "área de serviço"),   // lavadora
+        new Spot(-4.6f, 0.62f, 2.85f, "corredor"),        // aparador
+        new Spot(-6.2f, 0.14f, 17.6f, "quintal"),         // grama
     };
     /** Baterias da lanterna espalhadas pela casa e pelo quintal (0.4.0):
      *  pegar recarrega; todas voltam quando a tarefa de pilha começa. */
     public static final Spot[] BATTERY_SPOTS = {
-        new Spot(-3.25f, 7.9f, "cozinha"),
-        new Spot(1.1f, 2.6f, "biblioteca"),
-        new Spot(-3.6f, -9.15f, "banheiro"),
-        new Spot(-11.55f, -2.6f, "quarto da criança"),
-        new Spot(-11.15f, 6.7f, "sala de estar"),
-        new Spot(-1.35f, 2.75f, "corredor"),
-        new Spot(8.3f, -2.85f, "escritório"),
-        new Spot(12.3f, 8.9f, "área de serviço"),
-        new Spot(-8.2f, 12.6f, "quintal"),
-        new Spot(10.6f, 13.6f, "galpão do quintal"),
-        new Spot(0.4f, 17.9f, "quintal"),
-        new Spot(-12.45f, -6.55f, "quarto do fundo"),
+        new Spot(-4.2f, 1.02f, 8.25f, "cozinha"),          // balcão
+        new Spot(1.1f, 0.14f, 2.6f, "biblioteca"),         // chão, canto do altar
+        new Spot(-3.6f, 0.92f, -9.15f, "banheiro"),        // pia
+        new Spot(-11.55f, 0.68f, -2.6f, "quarto da criança"), // beliche
+        new Spot(-11.15f, 0.55f, 6.7f, "sala de estar"),   // mesa de centro
+        new Spot(-1.35f, 0.92f, 2.75f, "corredor"),        // caixa
+        new Spot(8.3f, 0.88f, -2.85f, "escritório"),       // mesa
+        new Spot(12.3f, 1.18f, 8.9f, "área de serviço"),   // caixa grande
+        new Spot(-8.2f, 0.14f, 12.6f, "quintal"),          // grama
+        new Spot(11.9f, 1.02f, 13.6f, "galpão do quintal"),// caixa do galpão
+        new Spot(0.4f, 0.14f, 17.9f, "quintal"),           // grama
+        new Spot(-12.45f, 0.82f, -6.55f, "quarto do fundo"),// criado-mudo
     };
     public static final Spot[] PAGE_SPOTS = {
-        new Spot(-12.55f, 4.3f, "sala de estar"),
-        new Spot(-5.85f, 0.2f, "corredor"),
-        new Spot(5.85f, 2.65f, "biblioteca"),
-        new Spot(-0.75f, 8.85f, "cozinha"),
-        new Spot(-7.15f, -4.05f, "quarto do fundo"),
-        new Spot(6.0f, 9.3f, "sala de jantar"),
+        new Spot(-12.35f, 0.68f, 4.35f, "sala de estar"), // braço do sofá
+        new Spot(-5.85f, 0.55f, 2.55f, "corredor"),       // poltrona
+        new Spot(5.85f, 0.55f, 2.65f, "biblioteca"),      // poltrona
+        new Spot(-0.75f, 1.02f, 8.85f, "cozinha"),        // bancada
+        new Spot(-7.15f, 0.14f, -4.05f, "quarto do fundo"),// chão
+        new Spot(6.0f, 0.92f, 9.3f, "sala de jantar"),    // aparador
     };
     /**
      * Velas acesas da tarefa. Posicoes alcancaveis a pe, longe de colisao
@@ -133,10 +142,13 @@ public final class House {
     public static final float[][] CANDLES = {
         {-12.45f, -6.9f}, {5.6f, 9.3f}, {-1.05f, -2.7f}, {5.95f, 1.1f},
     };
+    /** Bilhetes: x, z, vertical? (1 = parede vertical, papel de lado).
+     *  Todos encostados em parede real, fora de vão de porta (0.6.3:
+     *  o do galpão ficava flutuando no vão da abertura). */
     public static final float[][] NOTES = {
-        {-9.0f, 9.78f}, {-3.25f, -3.13f}, {-6.72f, -1.8f},
-        {-6.28f, 5.2f}, {1.8f, -3.57f}, {6.72f, -5.0f},
-        {-3.9f, 10.22f}, {8.45f, 15.2f},
+        {-9.0f, 9.78f, 0}, {-4.9f, -3.13f, 0}, {-6.72f, -1.8f, 1},
+        {-6.28f, 5.2f, 1}, {1.8f, -3.57f, 0}, {6.72f, -5.0f, 1},
+        {-5.2f, 10.22f, 0}, {9.2f, 12.90f, 0},
     };
     /** Janelas que a tarefa pode mandar fechar: x, z, rotY da parede. */
     public static final float[][] WINDOWS = {
@@ -150,11 +162,11 @@ public final class House {
 
     // ---- pontos das tarefas novas da 0.5.0 (todos alcançáveis a pé) ----
     public static final Spot[] PHOTO_SPOTS = {
-        new Spot(-12.5f, 8.2f, "sala de estar"),
-        new Spot(5.8f, -2.55f, "biblioteca"),
-        new Spot(12.5f, 2.55f, "escritório"),
-        new Spot(-3.25f, -9.45f, "banheiro"),
-        new Spot(6.0f, 5.2f, "sala de jantar"),
+        new Spot(-12.78f, 1.72f, 8.2f, 1.57f, "sala de estar"), // parede oeste
+        new Spot(6.28f, 1.72f, -2.55f, 1.57f, "biblioteca"),    // parede leste
+        new Spot(12.78f, 1.72f, 2.55f, 1.57f, "escritório"),    // parede leste
+        new Spot(-2.35f, 1.72f, -9.78f, 0f, "banheiro"),        // parede norte
+        new Spot(6.28f, 1.72f, 5.2f, 1.57f, "sala de jantar"),  // parede leste
     };
     /** Velas negras do altar da biblioteca (acender as 3). */
     public static final float[][] ALTAR_CANDLES = {
@@ -163,19 +175,19 @@ public final class House {
     public static final Spot ALTAR_SPOT = new Spot(1.15f, 1.9f, "biblioteca");
     public static final Spot GATE_SPOT = new Spot(0f, 18.45f, "portão do quintal");
     public static final Spot GENERATOR_SPOT = new Spot(10.15f, 17.1f, "galpão do quintal");
-    public static final Spot SHED_KEY_SPOT = new Spot(-6.2f, 12.15f, "quintal");
+    public static final Spot SHED_KEY_SPOT = new Spot(-6.2f, 0.14f, 12.15f, "quintal");
     public static final Spot SHED_DOOR_SPOT = new Spot(8.1f, 15.2f, "galpão do quintal");
     public static final Spot MIRROR_SPOT = new Spot(-3.6f, -9.3f, "banheiro");
     public static final Spot[] YARD_PAGE_SPOTS = {
-        new Spot(-11.0f, 14.8f, "quintal"),
-        new Spot(0.5f, 16.5f, "quintal"),
-        new Spot(5.8f, 11.4f, "quintal"),
-        new Spot(-7.0f, 18.15f, "quintal"),
+        new Spot(-11.0f, 0.05f, 14.8f, "quintal"),
+        new Spot(0.5f, 0.05f, 16.5f, "quintal"),
+        new Spot(5.8f, 0.05f, 11.4f, "quintal"),
+        new Spot(-7.0f, 0.05f, 18.15f, "quintal"),
     };
     public static final Spot[] CAN_SPOTS = {
-        new Spot(-3.25f, 5.55f, "cozinha"),
-        new Spot(2.0f, 14.6f, "quintal"),
-        new Spot(-3.25f, 1.75f, "corredor"),
+        new Spot(-3.25f, 0.10f, 5.55f, "cozinha"),
+        new Spot(2.0f, 0.10f, 14.6f, "quintal"),
+        new Spot(-3.25f, 0.10f, 1.75f, "corredor"),
     };
     /** Onde a boneca amaldiçoada pode estar (muda a cada trovoada). */
     public static final float[][] DOLL_SPOTS = {
@@ -595,10 +607,10 @@ public final class House {
         fm("bench", 1.9f, -4.0f, 0f, 2.1f, 0.9f, 0.5f);
         deco("trashcan", 6.0f, 0f, -4.0f, 0f, 1.9f);
         // Quadro do disjuntor na parede leste.
-        STATIC.add(new RBox(6.32f, 1.55f, -6.7f, 0.12f, 0.85f, 0.62f,
-                0.32f, 0.34f, 0.36f, 0.04f));
-        STATIC.add(new RBox(6.24f, 1.55f, -6.7f, 0.06f, 0.3f, 0.14f,
-                0.75f, 0.25f, 0.15f, 0.25f));
+        STATIC.add(new RBox(6.32f, 1.55f, -6.7f, 0.12f, 0.78f, 0.54f,
+                0.20f, 0.22f, 0.24f, 0.015f));
+        STATIC.add(new RBox(6.24f, 1.55f, -6.7f, 0.06f, 0.26f, 0.12f,
+                0.55f, 0.20f, 0.12f, 0.10f));
 
         // ===== 3 QUARTO DA SAIDA =====
         fm("bedSingle", 12.25f, -6.2f, E, 2.1f, 2.4f, 1.3f); // esconderijo embaixo
@@ -625,7 +637,7 @@ public final class House {
             boolean vertical = w[2] == 1;
             float sx = vertical ? 0.06f : 1.6f, sz = vertical ? 1.6f : 0.06f;
             STATIC.add(new RBox(w[0], 1.85f, w[1], sx, 1.6f, sz,
-                    0.30f, 0.40f, 0.56f, 0.30f));
+                    0.16f, 0.23f, 0.34f, 0.12f));
             STATIC.add(new RBox(w[0], 1.85f, w[1], vertical ? 0.09f : 0.09f, 1.6f,
                     vertical ? 0.09f : 0.09f, 0.14f, 0.10f, 0.07f, 0f));
             STATIC.add(new RBox(w[0], 1.85f, w[1], sx, 0.09f, sz,
@@ -673,9 +685,17 @@ public final class House {
         COLLISION.add(exitBox); LOS_BLOCKERS.add(exitBox);
         // Bilhetes no cenario.
         for (float[] n : NOTES) {
-            boolean vertical = Math.abs(n[0]) % 6.5f < 0.35f || Math.abs(n[0]) > 12f;
-            STATIC.add(new RBox(n[0], 1.4f, n[1], vertical ? 0.04f : 0.36f, 0.46f,
-                    vertical ? 0.36f : 0.04f, 0.82f, 0.78f, 0.66f, 0.14f, 0f, 0.05f));
+            boolean vertical = n[2] == 1;
+            STATIC.add(new RBox(n[0], 1.42f, n[1], vertical ? 0.035f : 0.32f, 0.42f,
+                    vertical ? 0.32f : 0.035f, 0.62f, 0.58f, 0.48f, 0.045f, 0f, 0.05f));
+            // Riscos de escrita: papel não é retângulo branco chapado.
+            for (int line = 0; line < 3; line++) {
+                float ly = 1.52f - line * 0.11f;
+                STATIC.add(new RBox(n[0] + (vertical ? (n[0] < 0 ? 0.025f : -0.025f) : 0f),
+                        ly, n[1] + (vertical ? 0f : (n[1] > 5f ? -0.025f : 0.025f)),
+                        vertical ? 0.02f : 0.22f, 0.025f,
+                        vertical ? 0.22f : 0.02f, 0.20f, 0.17f, 0.14f, 0.02f, 0f, 0.05f));
+            }
         }
         // Mesinhas/suportes das velas (a vela em si e dinamica).
         fm("sideTable", 5.6f, 9.42f, 3.14f, 1.9f, 0.95f, 0.5f);
@@ -903,8 +923,8 @@ public final class House {
         }
         // Molduras das fotos amaldiçoadas nas paredes.
         for (Spot ph : PHOTO_SPOTS) {
-            STATIC.add(new RBox(ph.x, 1.72f, ph.z, 0.52f, 0.66f, 0.05f,
-                    0.20f, 0.15f, 0.10f, 0.02f, Math.abs(ph.x) > 12f ? 1.57f : 0f, 0.05f));
+            STATIC.add(new RBox(ph.x, ph.y, ph.z, 0.52f, 0.66f, 0.05f,
+                    0.20f, 0.15f, 0.10f, 0.02f, ph.rotY, 0.05f));
         }
         // Quarto selado: tabuas pregadas na porta da despensa (visual).
         for (int i = 0; i < 3; i++) {

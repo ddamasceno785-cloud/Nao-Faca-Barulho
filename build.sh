@@ -9,7 +9,7 @@ export JAVA_HOME="${JAVA_HOME:-$TOOLCHAIN/jdk-17}"
 export PATH="$JAVA_HOME/bin:$PATH"
 BT="${BUILD_TOOLS:-$TOOLCHAIN/sdk/build-tools/34.0.0}"
 ANDROID_JAR="${ANDROID_JAR:-$TOOLCHAIN/sdk/platforms/android-34/android.jar}"
-SAIDA="${SAIDA:-$HOME/workspace/your_files/Nao-Faca-Barulho-0.6.2.apk}"
+SAIDA="${SAIDA:-$HOME/workspace/your_files/Nao-Faca-Barulho-0.6.3.apk}"
 KEYSTORE="${NFB_KEYSTORE:-$HOME/workspace/.keys/nao-faca-barulho.keystore}"
 PASS_FILE="${NFB_KEYSTORE_PASS_FILE:-$HOME/workspace/.keys/nao-faca-barulho-keystore.pass}"
 

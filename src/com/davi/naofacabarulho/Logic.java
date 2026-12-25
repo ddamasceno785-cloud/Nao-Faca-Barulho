@@ -193,10 +193,127 @@ public final class Logic {
      * vendo/ouvindo, bem perto) ou desistir e voltar a patrulhar.
      */
     public static final float MONSTER_RADIUS = 0.34f;
-    /** Raio de captura: braço longo dele; alcançável mesmo no canto. */
-    public static final float MONSTER_CAPTURE_RADIUS = 0.95f;
+    /**
+     * Contato físico (0.6.3): centros a até 1,18 m capturam. O corpo
+     * visual dele tem ~0,92 m de manto e braços longos; com 0,95 m ele
+     * enchia a tela do Davi sem capturar quando móvel/parede mantinha
+     * o centro a 1,0-1,3 m. Parede entre os dois continua protegendo.
+     */
+    public static final float MONSTER_CAPTURE_RADIUS = 1.18f;
+    /** Alcance do braço em perseguição consciente, olhando pro jogador. */
+    public static final float MONSTER_ARM_REACH = 1.42f;
     /** Agarrar no canto: só parado, perto e depois de tentar contornar. */
-    public static final float MONSTER_GRAB_RADIUS = 1.50f;
+    public static final float MONSTER_GRAB_RADIUS = 1.55f;
+
+    /** Dot da direção que o monstro encara com a direção do jogador. */
+    public static double monsterFacingDot(double mx, double mz, double mYaw,
+                                          double px, double pz) {
+        double dx = px - mx, dz = pz - mz;
+        double len = Math.hypot(dx, dz);
+        if (len < 1e-6) return 1.0;
+        double fx = -Math.sin(mYaw), fz = -Math.cos(mYaw);
+        return (fx * dx + fz * dz) / len;
+    }
+
+    /**
+     * Captura justa e confiável (0.6.3): contato captura em qualquer
+     * estado; em perseguição consciente, o braço alcança um pouco mais
+     * se ele estiver voltado pro jogador. Nunca através de parede e
+     * nunca em esconderijo seguro (sem ser visto entrar).
+     */
+    public static boolean monsterCaptureCheck(double dist, boolean safeHidden,
+                                              boolean wallClear,
+                                              boolean awareChase,
+                                              double facingDot) {
+        if (safeHidden || !wallClear || Double.isNaN(dist) || dist < 0) return false;
+        if (dist <= MONSTER_CAPTURE_RADIUS) return true;
+        return awareChase && dist <= MONSTER_ARM_REACH && facingDot > 0.10;
+    }
+
+    /**
+     * Visão real (0.6.3): cone de ~130 graus, alcance por postura/
+     * lanterna/dificuldade e parede bloqueando. Antes não havia cone:
+     * ele "via" pelas costas e em silêncio, com cara de telepatia.
+     * Lanterna acesa vaza luz pros lados (cone abre), mas só com linha
+     * de visão livre. Encostado, ele percebe pelo contato.
+     */
+    public static boolean monsterCanSee(double dist, double facingDot,
+                                        double detectRange, boolean wallClear,
+                                        boolean safeHidden,
+                                        boolean flashlightOn) {
+        if (safeHidden || !wallClear || Double.isNaN(dist)) return false;
+        if (dist <= MONSTER_CAPTURE_RADIUS) return true;
+        if (dist > detectRange) return false;
+        double cone = flashlightOn ? 0.02 : 0.42;
+        return facingDot > cone;
+    }
+
+    /**
+     * Velocidade com que a desconfiança visual vira perseguição:
+     * de perto/lanterna/correndo é quase imediato; na borda do alcance,
+     * agachado e quieto, leva um instante — dá tempo de congelar.
+     */
+    public static double sightSuspicionRate(double dist, double detectRange,
+                                            boolean flashlightOn,
+                                            boolean running,
+                                            boolean crouched) {
+        double closeness = clamp(1.25 - dist / Math.max(1.0, detectRange), 0.25, 1.25);
+        double rate = 1.5 * closeness;
+        if (flashlightOn) rate += 0.8;
+        if (running) rate += 0.9;
+        if (crouched) rate *= 0.65;
+        return rate;
+    }
+
+    /**
+     * Ponto que ele ouviu (0.6.3): barulho longe dá direção e área,
+     * não GPS exato. De perto, ele localiza bem; de longe, vai até um
+     * ponto aproximado na direção do som, com erro lateral. angleJitter
+     * vem do sorteio do jogo (-1..1); nos testes é fixo.
+     */
+    public static float[] heardPoint(float mx, float mz, float px, float pz,
+                                     boolean loud, double angleJitter) {
+        double dx = px - mx, dz = pz - mz;
+        double dist = Math.hypot(dx, dz);
+        if (dist < 3.5) return new float[]{px, pz};
+        double reach = loud ? Math.min(dist, 9.0) : Math.min(dist, 6.0);
+        double ux = dx / dist, uz = dz / dist;
+        double side = clamp(angleJitter, -1, 1)
+                * Math.min(2.4, dist * (loud ? 0.16 : 0.24));
+        return new float[]{(float) (mx + ux * reach - uz * side),
+                (float) (mz + uz * reach + ux * side)};
+    }
+
+    /**
+     * Chunk de estrutura visível? (0.6.3) Conservador de propósito:
+     * só corta se o bloco INTEIRO estiver atrás do plano da câmera ou
+     * longe demais pelo ponto mais perto. Antes cortava pelo centro do
+     * bloco de 6,5 m e parede visível sumia, deixando bilhete/disjuntor
+     * flutuando no vão (prints do Davi no gráfico baixo).
+     */
+    public static boolean staticChunkVisible(float camX, float camZ,
+                                             float dirX, float dirZ,
+                                             float minX, float maxX,
+                                             float minZ, float maxZ,
+                                             int quality) {
+        float nearX = clampF(camX, minX, maxX);
+        float nearZ = clampF(camZ, minZ, maxZ);
+        double nearDist = Math.hypot(nearX - camX, nearZ - camZ);
+        double maxDist = quality <= 0 ? 19.0 : quality == 1 ? 22.0 : 26.0;
+        if (nearDist > maxDist) return false;
+        // Atrás só se TODOS os cantos estiverem atrás, com margem.
+        float[][] corners = {{minX, minZ}, {minX, maxZ}, {maxX, minZ}, {maxX, maxZ}};
+        double bestDot = -1e9;
+        for (float[] c : corners) {
+            double dot = (c[0] - camX) * dirX + (c[1] - camZ) * dirZ;
+            if (dot > bestDot) bestDot = dot;
+        }
+        return bestDot > -2.5;
+    }
+
+    private static float clampF(float v, float lo, float hi) {
+        return Math.max(lo, Math.min(hi, v));
+    }
 
     public enum NavEvent { NONE, ARRIVED, ABANDONED, GRAB }
 
@@ -914,6 +1031,16 @@ public final class Logic {
     }
 
     /**
+     * Barulho de interagir no modo sem microfone (0.6.3): chama
+     * atenção de perto nas dificuldades altas, mas não é grito.
+     * Antes era 13 dB e no Difícil/Pesadelo virava barulho ALTO:
+     * pegar uma bateria fazia ele caçar do outro lado da casa.
+     */
+    public static double simInteractNoise(boolean crouched) {
+        return crouched ? 4.0 : 9.0;
+    }
+
+    /**
      * Distancia em que a entidade enxerga o jogador (linha de visao livre).
      * Correr e lanterna acesa entregam; agachar protege.
      */
@@ -1132,15 +1259,22 @@ public final class Logic {
     public static int governedQuality(int current, double fps, boolean auto) {
         if (!auto) return current;
         int q = (int) clamp(current, 0, 2);
-        if (fps < 22 && q > 0) return q - 1;
-        if (fps < 27 && q > 1) return 1;
-        if (fps > 34 && q < 2) return q + 1;
+        if (fps < 20 && q > 0) return q - 1;
+        if (fps < 26 && q > 1) return 1;
+        if (fps > 38 && q < 2) return q + 1;
         return q;
     }
 
     /** Raio de culling de móveis por nível de qualidade (metros). */
     public static float modelCullDistance(int quality) {
-        return quality <= 0 ? 9.5f : quality == 1 ? 11.5f : 13f;
+        // 0.6.3: piso mais alto — móvel sumindo a 9,5 m lia como mapa
+        // quebrado. Estrutura nunca entra neste culling.
+        return quality <= 0 ? 11.0f : quality == 1 ? 12.5f : 14.0f;
+    }
+
+    /** Detalhe pequeno some um pouco antes, mas não na cara do jogador. */
+    public static float detailCullDistance(int quality) {
+        return quality <= 0 ? 7.5f : quality == 1 ? 9.5f : 14.0f;
     }
 
     // ---------- Nota final ----------

@@ -19,7 +19,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Random;
 
+import javax.microedition.khronos.egl.EGL10;
 import javax.microedition.khronos.egl.EGLConfig;
+import javax.microedition.khronos.egl.EGLDisplay;
 import javax.microedition.khronos.opengles.GL10;
 
 /**
@@ -177,6 +179,13 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     // monstro; tempo parado + desistência temporária evitam o loop.
     private double playerStillTime, monsterGiveUpTime;
     private float lastPlayerX = Float.NaN, lastPlayerZ = Float.NaN;
+    // 0.6.3 anti-telepatia: ele só sabe o ÚLTIMO ponto visto/ouvido.
+    // Sem ver (cone+alcance+parede) e sem ouvir, esse ponto envelhece
+    // e ele volta a patrulhar — silêncio de verdade protege.
+    private float lastKnownX, lastKnownZ;
+    private boolean hasLastKnown;
+    private double sightSuspicion;
+    private int patrolNode = -1;
     // Figura distante que some (evento de tensao justo, não mata).
     private float ghostX, ghostZ, ghostYaw;
     private double ghostUntil;
@@ -239,6 +248,32 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         sounds = new SoundFx(ctx);
         loadModels(ctx);
         setEGLContextClientVersion(2);
+        // 0.6.3 nitidez: MSAA 2x quando o aparelho oferece (borda
+        // serrilhada lia como "baixa resolução"), com fallback seguro.
+        setEGLConfigChooser(new EGLConfigChooser() {
+            @Override public EGLConfig chooseConfig(EGL10 egl, EGLDisplay display) {
+                int[] attribs = {
+                    EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8,
+                    EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_ALPHA_SIZE, 8,
+                    EGL10.EGL_DEPTH_SIZE, 16,
+                    EGL10.EGL_SAMPLE_BUFFERS, 1, EGL10.EGL_SAMPLES, 2,
+                    0x3040 /* EGL_RENDERABLE_TYPE */, 0x0004 /* ES2 */,
+                    EGL10.EGL_NONE
+                };
+                EGLConfig[] configs = new EGLConfig[1];
+                int[] num = new int[1];
+                if (egl.eglChooseConfig(display, attribs, configs, 1, num)
+                        && num[0] > 0) return configs[0];
+                int[] fallback = {
+                    EGL10.EGL_RED_SIZE, 8, EGL10.EGL_GREEN_SIZE, 8,
+                    EGL10.EGL_BLUE_SIZE, 8, EGL10.EGL_ALPHA_SIZE, 8,
+                    EGL10.EGL_DEPTH_SIZE, 16,
+                    0x3040, 0x0004, EGL10.EGL_NONE
+                };
+                egl.eglChooseConfig(display, fallback, configs, 1, num);
+                return configs[0];
+            }
+        });
         setRenderer(this);
         setRenderMode(RENDERMODE_CONTINUOUSLY);
         setupMenuScene();
@@ -453,6 +488,8 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         monsterNav.clear();
         playerStillTime = 0; monsterGiveUpTime = 0;
         lastPlayerX = Float.NaN; lastPlayerZ = Float.NaN;
+        hasLastKnown = false; sightSuspicion = 0; patrolNode = -1;
+        mYaw = 0f;
         timeSec = 0; heardCount = 0; maxRelDb = 0;
         hasKey = false; tasksDone = 0; currentTask = null; sustained = null;
         fuseVisible = false; fuseTaken = false;
@@ -641,8 +678,17 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         float dx = px - mx, dz = pz - mz;
         monsterDist = (float) Math.sqrt(dx * dx + dz * dz);
         if (playMode == PlayMode.SINGLE || playMode == PlayMode.TRAIN_SURVIVOR) {
+            // 0.6.3: contato captura sempre; em perseguição consciente
+            // o braço alcança 1,42 m. Parede no meio protege, e
+            // esconderijo sem ser visto entrar continua seguro.
             boolean safeHidden = hidden && Logic.hiddenIsSafe(monsterSawEnter);
-            if (!safeHidden && monsterDist < Logic.MONSTER_CAPTURE_RADIUS) caught();
+            boolean wallClear = !Logic.segmentBlocked(mx, mz, px, pz,
+                    House.LOS_BLOCKERS);
+            boolean aware = monsterMode == MonsterMode.CHASE
+                    || (hidden && monsterSawEnter);
+            double facing = Logic.monsterFacingDot(mx, mz, mYaw, px, pz);
+            if (Logic.monsterCaptureCheck(monsterDist, safeHidden, wallClear,
+                    aware, facing)) caught();
         }
         sonarCooldownLeft = sonar.cooldownLeft(timeSec);
         // ondas de barulho envelhecem e somem
@@ -759,7 +805,10 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                     && currentTask != Logic.TaskType.WHISPER
                     && monsterDist < hearRange) {
                 monsterMode = MonsterMode.INVESTIGATE;
-                setMonsterTarget(px, pz);
+                float[] hp = Logic.heardPoint(mx, mz, px, pz, false,
+                        rnd.nextDouble() * 2 - 1);
+                lastKnownX = hp[0]; lastKnownZ = hp[1]; hasLastKnown = true;
+                setMonsterTarget(hp[0], hp[1]);
                 investigateWait = 0;
                 whisperSustain = 0;
                 sounds.whisper();
@@ -776,12 +825,21 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         loudSustain = 0;
         loseTimer = 0;
         if (hidden && Logic.hiddenIsSafe(monsterSawEnter)) {
-            // Ouviu, mas não sabe onde: investiga a área, não arranca.
+            // Ouviu, mas não sabe onde: investiga a ÁREA aproximada do
+            // som, não o esconderijo exato (0.6.3 anti-telepatia).
             monsterMode = MonsterMode.INVESTIGATE;
-            setMonsterTarget(px, pz);
+            float[] hp = Logic.heardPoint(mx, mz, px, pz, true,
+                    rnd.nextDouble() * 2 - 1);
+            lastKnownX = hp[0]; lastKnownZ = hp[1]; hasLastKnown = true;
+            setMonsterTarget(hp[0], hp[1]);
+            investigateWait = 0;
             showMessage("Ele ouviu!", "Mas não sabe onde você esta. Fique quieto.", 2800);
         } else {
+            // Barulho alto entrega o ponto DE AGORA. Se você calar e
+            // sair dali, o alvo não acompanha: é o último ponto ouvido.
             monsterMode = MonsterMode.CHASE;
+            lastKnownX = px; lastKnownZ = pz; hasLastKnown = true;
+            sightSuspicion = 1.0;
             setMonsterTarget(px, pz);
             showMessage("Ele ouviu você!", "Corra, agache ou se esconda.", 2600);
         }
@@ -837,11 +895,21 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                         heardLoud();
                     } else if (monsterMode == MonsterMode.PATROL
                             || monsterMode == MonsterMode.INVESTIGATE) {
+                        // Passo ouvido = direção/área, não GPS (0.6.3).
                         monsterMode = MonsterMode.INVESTIGATE;
-                        setMonsterTarget(px, pz);
+                        float[] hp = Logic.heardPoint(mx, mz, px, pz, false,
+                                rnd.nextDouble() * 2 - 1);
+                        lastKnownX = hp[0]; lastKnownZ = hp[1];
+                        hasLastKnown = true;
+                        setMonsterTarget(hp[0], hp[1]);
                         investigateWait = 0;
-                    } else if (monsterMode == MonsterMode.CHASE) {
-                        setMonsterTarget(px, pz);
+                    } else if (monsterMode == MonsterMode.CHASE && lvl == 2) {
+                        // Correndo em perseguição: cada passo alto
+                        // atualiza o último ponto ouvido (e só isso).
+                        lastKnownX = px; lastKnownZ = pz; hasLastKnown = true;
+                        if (dist(monsterTargetX, monsterTargetZ, px, pz) > 0.85f) {
+                            setMonsterTarget(px, pz);
+                        }
                         loseTimer = 0;
                     }
                 }
@@ -1256,10 +1324,21 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         return (float) Math.sqrt(dx * dx + dz * dz);
     }
 
+    /**
+     * Ele está vendo o jogador AGORA? (0.6.3) Cone de visão real na
+     * direção que ele encara, alcance por postura/lanterna/dificuldade
+     * e parede bloqueando. Antes era omnidirecional até 7,5 m: ele
+     * perseguia jogador silencioso pelas costas — telepatia.
+     */
     private boolean monsterSeesPlayer(float dPlayer) {
-        if (hidden && Logic.hiddenIsSafe(monsterSawEnter)) return false;
-        return dPlayer < 7.5f
-                && !Logic.segmentBlocked(mx, mz, px, pz, House.LOS_BLOCKERS);
+        boolean safeHidden = hidden && Logic.hiddenIsSafe(monsterSawEnter);
+        boolean wallClear = !Logic.segmentBlocked(mx, mz, px, pz,
+                House.LOS_BLOCKERS);
+        double detect = Logic.detectionRange(runHeld && !crouched, crouched,
+                flashlightOn && !hidden, difficulty);
+        double facing = Logic.monsterFacingDot(mx, mz, mYaw, px, pz);
+        return Logic.monsterCanSee(dPlayer, facing, detect, wallClear,
+                safeHidden, flashlightOn && !hidden);
     }
 
     private void updateMonster(double dt) {
@@ -1298,34 +1377,49 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         }
         trackPlayerStill(dt);
         float dPlayer = dist(mx, mz, px, pz);
-        boolean los = monsterSeesPlayer(dPlayer);
+        boolean sees = monsterSeesPlayer(dPlayer);
         double detect = Logic.detectionRange(runHeld && !crouched, crouched,
                 flashlightOn && !hidden, difficulty);
-        // 0.6.2: nada de recalcular a rota todo frame (era o que fazia
-        // ele oscilar em volta do móvel). Só mira de novo se o jogador
-        // saiu do lugar ou a rota acabou; depois de desistir de um
-        // canto, dá um respiro em vez de voltar pro mesmo loop.
+        // 0.6.3: desconfiança visual. Ver de raspão na borda do cone
+        // não vira perseguição instantânea; de perto/lanterna/correndo
+        // confirma rápido. Sem ver, a desconfiança esfria.
         boolean giveUpPause = monsterGiveUpTime > 0 && dPlayer > 1.6f;
-        if (los && dPlayer < detect && !hidden && !giveUpPause) {
-            if (monsterMode != MonsterMode.CHASE) {
-                monsterMode = MonsterMode.CHASE;
-                sounds.chaseSting();
-                showMessage("Ele viu você!", flashlightOn
-                        ? "A lanterna entregou você!" : "", 1900);
+        if (sees && !hidden && !giveUpPause) {
+            sightSuspicion += dt * Logic.sightSuspicionRate(dPlayer, detect,
+                    flashlightOn, runHeld && !crouched, crouched);
+            if (sightSuspicion >= 1.0) {
+                lastKnownX = px; lastKnownZ = pz; hasLastKnown = true;
+                if (monsterMode != MonsterMode.CHASE) {
+                    monsterMode = MonsterMode.CHASE;
+                    sounds.chaseSting();
+                    showMessage("Ele viu você!", flashlightOn
+                            ? "A lanterna entregou você!" : "", 1900);
+                    setMonsterTarget(px, pz);
+                } else if (dist(monsterTargetX, monsterTargetZ, px, pz) > 0.85f
+                        || (monsterNav.isEmpty()
+                            && monsterNav.cooldownLeft() <= 0)) {
+                    setMonsterTarget(px, pz);
+                }
+                loseTimer = 0;
+            } else if (sightSuspicion > 0.45
+                    && monsterMode == MonsterMode.PATROL) {
+                // Viu algo: investiga o ponto, sem saber que é você.
+                monsterMode = MonsterMode.INVESTIGATE;
+                lastKnownX = px; lastKnownZ = pz; hasLastKnown = true;
                 setMonsterTarget(px, pz);
-            } else if (dist(monsterTargetX, monsterTargetZ, px, pz) > 0.85f
-                    || (monsterNav.isEmpty()
-                        && monsterNav.cooldownLeft() <= 0)) {
-                setMonsterTarget(px, pz);
+                investigateWait = 0;
             }
-            loseTimer = 0;
+        } else {
+            sightSuspicion = Math.max(0, sightSuspicion - dt * 0.55);
         }
         if (hidden && monsterSawEnter) {
             // Viu entrar: vai direto ao esconderijo arrancar o jogador.
             if (monsterMode != MonsterMode.CHASE) monsterMode = MonsterMode.CHASE;
+            lastKnownX = px; lastKnownZ = pz; hasLastKnown = true;
             if (dist(monsterTargetX, monsterTargetZ, px, pz) > 0.5f) {
                 setMonsterTarget(px, pz);
             }
+            loseTimer = 0;
         }
 
         float speed;
@@ -1333,38 +1427,57 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             case CHASE:
                 speed = Logic.monsterChaseSpeed(difficulty);
                 loseTimer += dt;
-                if (los || (noiseNow == Logic.Noise.LOUD
-                        && dPlayer < Logic.loudHearRange(difficulty))
+                // Só renova o rastro vendo de verdade, ouvindo barulho
+                // alto novo (heardLoud) ou sabendo do esconderijo.
+                // Silêncio + sair da vista = ele vai ao último ponto
+                // conhecido, procura e desiste (0.6.3).
+                if ((sees && sightSuspicion >= 1.0)
                         || (hidden && monsterSawEnter)) {
                     loseTimer = 0;
-                    if (dist(monsterTargetX, monsterTargetZ, px, pz) > 0.85f) {
-                        setMonsterTarget(px, pz);
-                    }
                 } else if (loseTimer > Logic.monsterLoseTrailSeconds(difficulty)) {
                     monsterMode = MonsterMode.INVESTIGATE;
                     investigateWait = 0;
+                    sightSuspicion = 0;
+                    if (hasLastKnown) setMonsterTarget(lastKnownX, lastKnownZ);
                 }
                 break;
             case INVESTIGATE:
                 speed = Logic.monsterInvestigateSpeed(difficulty);
                 if (monsterNav.isEmpty()) {
                     investigateWait += dt;
-                    if (investigateWait > 2.5) monsterMode = MonsterMode.PATROL;
+                    // Procura olhando pros lados no ponto ouvido/visto.
+                    if (!monsterMoving) {
+                        mYaw += (float) (Math.sin(timeSec * 1.7) * dt * 1.6);
+                    }
+                    if (investigateWait > 2.5) {
+                        monsterMode = MonsterMode.PATROL;
+                        hasLastKnown = false;
+                        sightSuspicion = 0;
+                    }
                 }
                 break;
             default:
                 speed = Logic.monsterPatrolSpeed(difficulty);
                 if (monsterNav.isEmpty()) {
-                    int node = rnd.nextInt(House.NODES.length);
+                    // Patrulha sorteia cômodo sem olhar pro jogador:
+                    // nunca mira nele, só evita repetir o mesmo nó.
+                    int node;
+                    do {
+                        node = rnd.nextInt(House.NODES.length);
+                    } while (node == patrolNode);
+                    patrolNode = node;
                     setMonsterTarget(House.NODES[node][0], House.NODES[node][1]);
                 }
         }
 
         boolean safeHidden = hidden && Logic.hiddenIsSafe(monsterSawEnter);
+        boolean wallClear = !Logic.segmentBlocked(mx, mz, px, pz,
+                House.LOS_BLOCKERS);
         boolean canGrab = monsterMode == MonsterMode.CHASE && !safeHidden
                 && playerStillTime > 0.7
-                && (los || (hidden && monsterSawEnter)
-                    || dPlayer < Logic.MONSTER_GRAB_RADIUS);
+                && ((sees && sightSuspicion >= 1.0)
+                    || (hidden && monsterSawEnter)
+                    || (wallClear && dPlayer < Logic.MONSTER_GRAB_RADIUS));
         stepMonster(dt, speed, canGrab);
     }
 
@@ -1579,14 +1692,14 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             c.score = Logic.aimScore(d, aimDot, prio);
             cands.add(c);
         };
-        if (!hasKey) add.accept(cand("Pegar a chave", keySpot.x, 0.95f, keySpot.z, Action.KEY, 0), 3f);
+        if (!hasKey) add.accept(cand("Pegar a chave", keySpot.x, keySpot.y, keySpot.z, Action.KEY, 0), 3f);
         if (currentTask == Logic.TaskType.FUSE && fuseVisible && !fuseTaken) {
-            add.accept(cand("Pegar o fusível", fuseSpot.x, 0.9f, fuseSpot.z, Action.FUSE, 0), 3f);
+            add.accept(cand("Pegar o fusível", fuseSpot.x, fuseSpot.y, fuseSpot.z, Action.FUSE, 0), 3f);
         }
         // Baterias espalhadas: sempre pegaveis, recarregam a lanterna.
         for (int i = 0; i < House.BATTERY_SPOTS.length; i++) {
             if (!batteryTaken[i]) {
-                add.accept(cand("Pegar a bateria", House.BATTERY_SPOTS[i].x, 0.9f,
+                add.accept(cand("Pegar a bateria", House.BATTERY_SPOTS[i].x, House.BATTERY_SPOTS[i].y,
                         House.BATTERY_SPOTS[i].z, Action.BATTERY, i),
                         currentTask == Logic.TaskType.BATTERY ? 3f : 1.6f);
             }
@@ -1694,7 +1807,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         if (currentTask == Logic.TaskType.SHED_KEY && !shedOpened) {
             if (!hasShedKey) {
                 add.accept(cand("Pegar a chave do galpão", House.SHED_KEY_SPOT.x,
-                        0.7f, House.SHED_KEY_SPOT.z, Action.SHED_KEY_PICKUP, 0), 3f);
+                        House.SHED_KEY_SPOT.y, House.SHED_KEY_SPOT.z, Action.SHED_KEY_PICKUP, 0), 3f);
             } else {
                 Cand c = cand("Destrancar o galpão", House.SHED_DOOR_SPOT.x, 1.1f,
                         House.SHED_DOOR_SPOT.z, Action.SHED_DOOR, 0);
@@ -1706,7 +1819,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             for (int i = 0; i < yardPageActive.length; i++) {
                 if (yardPageActive[i] && !yardPageTaken[i]) {
                     add.accept(cand("Pegar a página", House.YARD_PAGE_SPOTS[i].x,
-                            0.7f, House.YARD_PAGE_SPOTS[i].z, Action.YARD_PAGE, i), 3f);
+                            House.YARD_PAGE_SPOTS[i].y, House.YARD_PAGE_SPOTS[i].z, Action.YARD_PAGE, i), 3f);
                 }
             }
         }
@@ -1714,7 +1827,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             if (!carryingCan) {
                 for (int i = 0; i < House.CAN_SPOTS.length; i++) {
                     if (i == canTakenIndex) continue;
-                    add.accept(cand("Pegar a lata", House.CAN_SPOTS[i].x, 0.7f,
+                    add.accept(cand("Pegar a lata", House.CAN_SPOTS[i].x, House.CAN_SPOTS[i].y,
                             House.CAN_SPOTS[i].z, Action.CAN_PICKUP, i), 3f);
                 }
             }
@@ -1762,7 +1875,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     private void doInteract() {
         Cand c = bestInteract();
         if (c == null) return;
-        if (!micMode) simNoise = Math.max(simNoise, crouched ? 8 : 13);
+        if (!micMode) simNoise = Math.max(simNoise, (float) Logic.simInteractNoise(crouched));
         switch (c.action) {
             case KEY:
                 hasKey = true;
@@ -1920,7 +2033,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             case HIDE_ENTER: {
                 hideSpot = House.HIDE_SPOTS[c.index];
                 float d = dist(mx, mz, px, pz);
-                monsterSawEnter = monsterSeesPlayer(d) && d < 7.5f;
+                monsterSawEnter = monsterSeesPlayer(d);
                 hidden = true;
                 px = hideSpot.x; pz = hideSpot.z;
                 crouched = false;
@@ -2562,8 +2675,11 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             sounds.growl();
             showMessage("Ele ouviu você!", "O monstro cego vem pelo barulho.", 2200);
         } else if (botLvl == 1 && monsterMode == MonsterMode.PATROL) {
+            // Barulho fraco: área aproximada, não GPS (0.6.3).
             monsterMode = MonsterMode.INVESTIGATE;
-            setMonsterTarget(px, pz);
+            float[] hp = Logic.heardPoint(mx, mz, px, pz, false,
+                    rnd.nextDouble() * 2 - 1);
+            setMonsterTarget(hp[0], hp[1]);
             investigateWait = 0;
         }
         botSonarTimer -= dt;
@@ -2645,7 +2761,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             " vNormal=mat3(uModel)*aNormal; vColor=aColor;\n" +
             " gl_Position=uMvp*wp; }";
     private static final String FRAG =
-            "precision mediump float;\n" +
+            "#ifdef GL_FRAGMENT_PRECISION_HIGH\nprecision highp float;\n#else\nprecision mediump float;\n#endif\n" +
             "varying vec3 vPos; varying vec3 vNormal; varying vec4 vColor;\n" +
             "uniform vec3 uCamPos; uniform vec3 uCamDir; uniform float uFlicker;\n" +
             "uniform float uFlash; uniform float uDark; uniform float uAmbient;\n" +
@@ -2656,6 +2772,9 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             "uniform float uBlind; uniform float uSonar; uniform float uQuality;\n" +
             "uniform float uMenu; uniform float uMenuEyes; uniform float uBrightness;\n" +
             "float hash(vec3 p){ return fract(sin(dot(p,vec3(12.9898,78.233,37.719)))*43758.5453); }\n" +
+            "float hash2(vec2 p){ return fract(sin(dot(p,vec2(127.1,311.7)))*43758.5453); }\n" +
+            "float vnoise(vec2 p){ vec2 i=floor(p); vec2 f=fract(p); f=f*f*(3.0-2.0*f);\n" +
+            " return mix(mix(hash2(i),hash2(i+vec2(1,0)),f.x),mix(hash2(i+vec2(0,1)),hash2(i+vec2(1,1)),f.x),f.y); }\n" +
             "void main(){\n" +
             " vec3 toFrag=vPos-uCamPos; float dist=length(toFrag); vec3 dir=toFrag/max(dist,0.001);\n" +
             " float aimDot=dot(dir,uCamDir);\n" +
@@ -2667,7 +2786,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             " vec3 n=normalize(vNormal);\n" +
             " float diff=max(dot(n,-dir),0.0);\n" +
             " vec3 refl=reflect(dir,n);\n" +
-            " float spec=pow(max(dot(refl,-dir),0.0),28.0)*0.20;\n" +
+            " float spec=pow(max(dot(refl,-dir),0.0),28.0)*0.12;\n" +
             " float moon=max(dot(n,normalize(vec3(0.35,0.8,-0.45))),0.0)\n" +
             "   *(0.05+0.16*uOutdoor)*uDark;\n" +
             " float bolt=max(dot(n,normalize(vec3(-0.4,0.85,0.35))),0.0)*uLightning\n" +
@@ -2694,18 +2813,31 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
             " vec3 od=uObjective-vPos; float odist=length(od);\n" +
             " light+=uObjectiveOn/(1.0+2.6*odist*odist)\n" +
             "   *max(dot(n,od/max(odist,0.001)),0.0)*0.9;\n" +
-            " float grain=0.86+0.28*hash(floor(vPos*14.0));\n" +
-            " float stain=0.82+0.36*hash(floor(vPos*2.3));\n" +
-            " float plank=0.92+0.14*sin(vPos.x*22.0+vPos.z*3.0);\n" +
+            // 0.6.3: detalhe contínuo (value noise interpolado) em vez
+            // de blocos floor() de 7 cm que liam como baixa resolução.
+            // UV pela face: parede, chão e teto ganham grão próprio;
+            // detalhe fino some com a distância pra não cintilar.
+            " vec2 suv=abs(n.y)>0.7 ? vPos.xz : (abs(n.x)>abs(n.z) ? vPos.zy : vPos.xy);\n" +
+            " float fade=exp(-dist*0.10);\n" +
+            " float fine=vnoise(suv*36.0)*0.55+vnoise(suv*13.0)*0.45;\n" +
+            " float grain=0.90+0.20*mix(0.5,fine,fade);\n" +
+            " float stain=0.86+0.28*vnoise(suv*1.7+7.3);\n" +
             " float ao=0.55+0.45*smoothstep(0.0,0.85,vPos.y);\n" +
             " vec3 base=vColor.rgb*grain*stain*ao;\n" +
-            " if(abs(n.y)>0.7) base*=plank;\n" +
-            " float wet=uOutdoor*pow(max(dot(refl,-dir),0.0),42.0)*0.35;\n" +
+            " if(abs(n.y)>0.7){ float board=fract(vPos.x/0.655);\n" +
+            "   float seam=smoothstep(0.0,0.05,board)*smoothstep(1.0,0.95,board);\n" +
+            "   float lines=vnoise(vec2(vPos.x*3.0,vPos.z*42.0));\n" +
+            "   base*=0.82+0.18*seam; base*=0.94+0.12*lines*fade; }\n" +
+            " else { base*=0.97+0.06*sin(suv.x*17.0); }\n" +
+            " float wet=uOutdoor*pow(max(dot(refl,-dir),0.0),42.0)*0.22;\n" +
             " float fog=exp(-dist*0.052);\n" +
             " float emissive=vColor.a;\n" +
             " if(uMenu>0.5) emissive=emissive>1.2 ? emissive*uMenuEyes\n" +
             "   : emissive*0.03;\n" +
             " vec3 col=(base*(light+wet)+vColor.rgb*emissive)*uBrightness;\n" +
+            // Tonemap suave: lanterna de perto não estoura janela azul,
+            // cadeira rosa nem bilhete pra branco (prints da 0.6.2).
+            " col=col/(1.0+col*0.42)*1.18;\n" +
             " col=mix(vec3(0.008,0.009,0.014),col,fog);\n" +
             " if(uBlind>0.5){\n" +
             "   float fres=pow(1.0-abs(dot(n,-dir)),2.0);\n" +
@@ -2726,7 +2858,8 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
     private final float[] proj = new float[16], view = new float[16], mvp = new float[16];
 
     private static final class Chunk {
-        FloatBuffer buffer; int verts; float cx, cz;
+        FloatBuffer buffer; int verts;
+        float minX, maxX, minZ, maxZ; // bounds reais (0.6.3)
     }
     private final List<Chunk> staticChunks = new ArrayList<>();
 
@@ -2822,33 +2955,39 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         uLampOn = GLES20.glGetUniformLocation(program, "uLampOn");
         // Geometria estatica em blocos por área: culling por distancia.
         Map<Long, Dyn> byChunk = new HashMap<>();
-        Map<Long, float[]> centers = new HashMap<>();
+        Map<Long, float[]> bounds = new HashMap<>();
         for (House.RBox b : House.STATIC) {
             long key;
-            float ccx, ccz;
-            if (b.sx > 8f || b.sz > 8f) { key = Long.MIN_VALUE; ccx = 0; ccz = 0; }
+            if (b.sx > 8f || b.sz > 8f) { key = Long.MIN_VALUE; }
             else {
                 int gx = (int) Math.floor((b.cx - House.MIN_X) / 6.5f);
                 int gz = (int) Math.floor((b.cz - House.MIN_Z) / 6.7f);
                 key = gx * 100L + gz;
-                ccx = House.MIN_X + gx * 6.5f + 3.25f;
-                ccz = House.MIN_Z + gz * 6.7f + 3.35f;
             }
             Dyn list = byChunk.get(key);
             if (list == null) {
                 list = new Dyn();
                 byChunk.put(key, list);
-                centers.put(key, new float[]{ccx, ccz});
+                bounds.put(key, new float[]{1e9f, -1e9f, 1e9f, -1e9f});
             }
             addBox(list, b);
+            float[] bb = bounds.get(key);
+            float ex = (b.rotY != 0f || b.rotZ != 0f)
+                    ? 0.5f * (float) Math.hypot(b.sx, b.sz) : b.sx / 2f;
+            float ez = (b.rotY != 0f || b.rotZ != 0f)
+                    ? 0.5f * (float) Math.hypot(b.sx, b.sz) : b.sz / 2f;
+            bb[0] = Math.min(bb[0], b.cx - ex);
+            bb[1] = Math.max(bb[1], b.cx + ex);
+            bb[2] = Math.min(bb[2], b.cz - ez);
+            bb[3] = Math.max(bb[3], b.cz + ez);
         }
         staticChunks.clear();
         for (Map.Entry<Long, Dyn> e : byChunk.entrySet()) {
             Chunk ch = new Chunk();
             ch.buffer = toBuffer(e.getValue());
             ch.verts = e.getValue().n / 10;
-            float[] c = centers.get(e.getKey());
-            ch.cx = c[0]; ch.cz = c[1];
+            float[] bb = bounds.get(e.getKey());
+            ch.minX = bb[0]; ch.maxX = bb[1]; ch.minZ = bb[2]; ch.maxZ = bb[3];
             staticChunks.add(ch);
         }
         GLES20.glEnable(GLES20.GL_DEPTH_TEST);
@@ -2903,8 +3042,10 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         }
         update(dt);
         long frameMs = (System.nanoTime() - now) / 1000000;
-        if (frameMs < 30) {
-            try { Thread.sleep(30 - frameMs); } catch (InterruptedException ignored) {}
+        // Teto ~58 FPS: o teto antigo de 30 ms travava o jogo em
+        // ~25-30 FPS e impedia o governador de subir a qualidade.
+        if (frameMs < 17) {
+            try { Thread.sleep(17 - frameMs); } catch (InterruptedException ignored) {}
         }
 
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT | GLES20.GL_DEPTH_BUFFER_BIT);
@@ -3027,15 +3168,13 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         GLES20.glEnableVertexAttribArray(aNormal);
         GLES20.glEnableVertexAttribArray(aColor);
 
-        float cullDist = qualityLevel == 0 ? 13f : qualityLevel == 1 ? 16f : 19f;
+        // Estrutura (parede/chão/teto/porta) nunca some no gráfico
+        // baixo: culling conservador pelos bounds reais do bloco —
+        // só corta bloco inteiro atrás da câmera ou longe demais.
         GLES20.glUniformMatrix4fv(uModel, 1, false, IDENTITY, 0);
         for (Chunk ch : staticChunks) {
-            float cd = dist(camX, camZ, ch.cx, ch.cz);
-            if (cd > cullDist + 4.5f) continue;
-            if (cd > 6f) {
-                float dot = ((ch.cx - camX) * dirX + (ch.cz - camZ) * dirZ) / cd;
-                if (dot < -0.55f) continue; // atrás da câmera: nem desenha
-            }
+            if (!Logic.staticChunkVisible(camX, camZ, dirX, dirZ,
+                    ch.minX, ch.maxX, ch.minZ, ch.maxZ, qualityLevel)) continue;
             drawBuffer(ch.buffer, ch.verts);
         }
 
@@ -3043,11 +3182,10 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         for (House.ModelPlace place : House.PLACEMENTS) {
             float d = dist(camX, camZ, place.x, place.z);
             if (d > modelCull) continue;
-            if (place.detail && qualityLevel == 0 && d > 6f) continue;
-            if (place.detail && qualityLevel == 1 && d > 9f) continue;
-            if (d > 3.2f) {
+            if (place.detail && d > Logic.detailCullDistance(qualityLevel)) continue;
+            if (d > 4.0f) {
                 float dot = ((place.x - camX) * dirX + (place.z - camZ) * dirZ) / d;
-                if (dot < -0.30f) continue;
+                if (dot < -0.55f) continue;
             }
             ModelMesh mesh = models.get(place.model);
             if (mesh == null) continue;
@@ -3183,7 +3321,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                     return null;
                 case FUSE:
                     return fuseSpot == null ? null
-                            : new float[]{fuseSpot.x, 0.9f, fuseSpot.z};
+                            : new float[]{fuseSpot.x, fuseSpot.y, fuseSpot.z};
                 case CANDLES: {
                     float[] best = null; float bd = 1e9f;
                     for (int i = 0; i < candleLit.length; i++) {
@@ -3200,7 +3338,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                         float d = dist(px, pz, House.PAGE_SPOTS[i].x, House.PAGE_SPOTS[i].z);
                         if (d < bd) { bd = d; best = House.PAGE_SPOTS[i]; }
                     }
-                    return best == null ? null : new float[]{best.x, 0.9f, best.z};
+                    return best == null ? null : new float[]{best.x, best.y, best.z};
                 }
                 case WINDOWS: {
                     float[] best = null; float bd = 1e9f;
@@ -3223,7 +3361,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                                 House.BATTERY_SPOTS[i].z);
                         if (d < bd) { bd = d; best = House.BATTERY_SPOTS[i]; }
                     }
-                    return best == null ? null : new float[]{best.x, 0.7f, best.z};
+                    return best == null ? null : new float[]{best.x, best.y, best.z};
                 }
                 case PHOTOS: {
                     House.Spot best = null; float bd = 1e9f;
@@ -3232,7 +3370,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                         float d = dist(px, pz, House.PHOTO_SPOTS[i].x, House.PHOTO_SPOTS[i].z);
                         if (d < bd) { bd = d; best = House.PHOTO_SPOTS[i]; }
                     }
-                    return best == null ? null : new float[]{best.x, 1.7f, best.z};
+                    return best == null ? null : new float[]{best.x, best.y, best.z};
                 }
                 case ALTAR: {
                     float[] best = null; float bd = 1e9f;
@@ -3268,7 +3406,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                     if (shedOpened) return null;
                     if (hasShedKey) return new float[]{
                             House.SHED_DOOR_SPOT.x, 1.1f, House.SHED_DOOR_SPOT.z};
-                    return new float[]{House.SHED_KEY_SPOT.x, 0.7f, House.SHED_KEY_SPOT.z};
+                    return new float[]{House.SHED_KEY_SPOT.x, House.SHED_KEY_SPOT.y, House.SHED_KEY_SPOT.z};
                 case MIRROR:
                     return new float[]{House.MIRROR_SPOT.x, 1.6f, House.MIRROR_SPOT.z};
                 case YARD_PAGES: {
@@ -3279,7 +3417,7 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                                 House.YARD_PAGE_SPOTS[i].z);
                         if (d < bd) { bd = d; best = House.YARD_PAGE_SPOTS[i]; }
                     }
-                    return best == null ? null : new float[]{best.x, 0.7f, best.z};
+                    return best == null ? null : new float[]{best.x, best.y, best.z};
                 }
                 case DISTRACT:
                     if (canThrown || carryingCan) return null;
@@ -3288,17 +3426,17 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                         float d = dist(px, pz, House.CAN_SPOTS[i].x, House.CAN_SPOTS[i].z);
                         if (d < bd) { bd = d; best = House.CAN_SPOTS[i]; }
                     }
-                    return best == null ? null : new float[]{best.x, 0.7f, best.z};
+                    return best == null ? null : new float[]{best.x, best.y, best.z};
                 default:
                     return null; // silencio/sussurro/esconder: sem luzinha
             }
         }
         if (tasksDone >= tasksTotal) {
             if (hasKey) return new float[]{House.EXIT_X, 1.2f, House.EXIT_Z + 0.6f};
-            if (keySpot != null) return new float[]{keySpot.x, 0.95f, keySpot.z};
+            if (keySpot != null) return new float[]{keySpot.x, keySpot.y, keySpot.z};
         }
         if (!hasKey && keySpot != null) {
-            return new float[]{keySpot.x, 0.95f, keySpot.z};
+            return new float[]{keySpot.x, keySpot.y, keySpot.z};
         }
         return null;
     }
@@ -3318,38 +3456,37 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
 
     private void buildDynamic(Dyn dyn, double t, float camX, float eyeY,
                               float camZ, float dirX, float dirY, float dirZ) {
+        // 0.6.3: itens apoiados na superfície (y do ponto), sem
+        // flutuar/girar — brilho discreto só pra achar no escuro.
         if (!hasKey && keySpot != null) {
-            float bobY = 0.95f + (float) Math.sin(t * 2.4) * 0.06f;
-            addBox(dyn, new House.RBox(keySpot.x, bobY, keySpot.z, 0.30f, 0.09f, 0.09f,
-                    0.95f, 0.75f, 0.20f, 0.55f));
-            addBox(dyn, new House.RBox(keySpot.x - 0.18f, bobY, keySpot.z, 0.12f, 0.20f, 0.06f,
-                    0.95f, 0.75f, 0.20f, 0.55f));
+            addBox(dyn, new House.RBox(keySpot.x, keySpot.y, keySpot.z, 0.30f, 0.07f, 0.09f,
+                    0.80f, 0.62f, 0.18f, 0.28f));
+            addBox(dyn, new House.RBox(keySpot.x - 0.18f, keySpot.y, keySpot.z, 0.12f, 0.16f, 0.06f,
+                    0.80f, 0.62f, 0.18f, 0.28f));
         }
         if (fuseVisible && !fuseTaken && fuseSpot != null) {
-            float bobY = 0.9f + (float) Math.sin(t * 2.4 + 1) * 0.06f;
-            addBox(dyn, new House.RBox(fuseSpot.x, bobY, fuseSpot.z, 0.16f, 0.34f, 0.16f,
-                    0.25f, 0.75f, 0.85f, 0.5f));
+            addBox(dyn, new House.RBox(fuseSpot.x, fuseSpot.y, fuseSpot.z, 0.15f, 0.30f, 0.15f,
+                    0.20f, 0.60f, 0.70f, 0.28f));
         }
         // Baterias espalhadas pela casa e pelo quintal (brilham de leve).
         for (int i = 0; i < House.BATTERY_SPOTS.length; i++) {
             if (batteryTaken[i]) continue;
             House.Spot bs = House.BATTERY_SPOTS[i];
             if (dist(camX, camZ, bs.x, bs.z) > 15f) continue;
-            float bobY = 0.62f + (float) Math.sin(t * 2.4 + i * 1.7) * 0.03f;
-            float spin = (float) (t * 1.8 + i);
-            addRotBox(dyn, bs.x, bobY, bs.z, 0.085f, 0.21f, 0.085f, spin, 0f,
-                    0.22f, 0.85f, 0.30f, 0.55f);
-            addRotBox(dyn, bs.x, bobY + 0.13f, bs.z, 0.045f, 0.05f, 0.045f, spin, 0f,
-                    0.85f, 0.85f, 0.85f, 0.45f);
-            addRotBox(dyn, bs.x, bobY, bs.z, 0.095f, 0.06f, 0.095f, spin, 0f,
-                    0.9f, 0.75f, 0.2f, 0.5f);
+            float rot = i * 0.7f;
+            addRotBox(dyn, bs.x, bs.y, bs.z, 0.085f, 0.21f, 0.085f, rot, 0f,
+                    0.18f, 0.68f, 0.25f, 0.30f);
+            addRotBox(dyn, bs.x, bs.y + 0.13f, bs.z, 0.045f, 0.05f, 0.045f, rot, 0f,
+                    0.70f, 0.70f, 0.70f, 0.22f);
+            addRotBox(dyn, bs.x, bs.y, bs.z, 0.095f, 0.06f, 0.095f, rot, 0f,
+                    0.72f, 0.58f, 0.16f, 0.26f);
         }
         for (int i = 0; i < pageActive.length; i++) {
             if (pageActive[i] && !pageTaken[i]) {
-                float bobY = 0.85f + (float) Math.sin(t * 2.0 + i) * 0.05f;
-                addRotBox(dyn, House.PAGE_SPOTS[i].x, bobY, House.PAGE_SPOTS[i].z,
-                        0.34f, 0.46f, 0.03f, (float) (t * 0.7 + i), 0.12f,
-                        0.88f, 0.84f, 0.70f, 0.42f);
+                // Página deitada na superfície, sem girar no ar.
+                addRotBox(dyn, House.PAGE_SPOTS[i].x, House.PAGE_SPOTS[i].y,
+                        House.PAGE_SPOTS[i].z, 0.34f, 0.03f, 0.46f,
+                        i * 0.6f, 0f, 0.66f, 0.62f, 0.50f, 0.16f);
             }
         }
         for (int i = 0; i < candleLit.length; i++) {
@@ -3381,26 +3518,26 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
         // Fotos / páginas do quintal / latas das tarefas novas.
         for (int i = 0; i < photoActive.length; i++) {
             if (photoActive[i] && !photoTaken[i]) {
-                addRotBox(dyn, House.PHOTO_SPOTS[i].x, 1.72f, House.PHOTO_SPOTS[i].z,
-                        0.44f, 0.58f, 0.03f,
-                        Math.abs(House.PHOTO_SPOTS[i].x) > 12f ? 1.57f : 0f, 0.04f,
-                        0.62f, 0.55f, 0.45f, 0.35f);
+                addRotBox(dyn, House.PHOTO_SPOTS[i].x, House.PHOTO_SPOTS[i].y,
+                        House.PHOTO_SPOTS[i].z, 0.44f, 0.58f, 0.03f,
+                        House.PHOTO_SPOTS[i].rotY, 0.04f,
+                        0.48f, 0.42f, 0.34f, 0.12f);
             }
         }
         for (int i = 0; i < yardPageActive.length; i++) {
             if (yardPageActive[i] && !yardPageTaken[i]) {
-                float bobY = 0.62f + (float) Math.sin(t * 2.0 + i * 2) * 0.04f;
-                addRotBox(dyn, House.YARD_PAGE_SPOTS[i].x, bobY,
-                        House.YARD_PAGE_SPOTS[i].z, 0.32f, 0.44f, 0.03f,
-                        (float) (t * 0.7 + i), 0.12f, 0.88f, 0.84f, 0.70f, 0.42f);
+                addRotBox(dyn, House.YARD_PAGE_SPOTS[i].x,
+                        House.YARD_PAGE_SPOTS[i].y,
+                        House.YARD_PAGE_SPOTS[i].z, 0.32f, 0.03f, 0.44f,
+                        i * 0.8f, 0f, 0.66f, 0.62f, 0.50f, 0.16f);
             }
         }
         if (currentTask == Logic.TaskType.DISTRACT && !carryingCan && !canThrown) {
             for (int i = 0; i < House.CAN_SPOTS.length; i++) {
                 if (i == canTakenIndex) continue;
-                addRotBox(dyn, House.CAN_SPOTS[i].x, 0.62f, House.CAN_SPOTS[i].z,
-                        0.09f, 0.16f, 0.09f, (float) (t * 1.4 + i), 0f,
-                        0.75f, 0.78f, 0.82f, 0.45f);
+                addRotBox(dyn, House.CAN_SPOTS[i].x, House.CAN_SPOTS[i].y,
+                        House.CAN_SPOTS[i].z, 0.09f, 0.16f, 0.09f,
+                        i * 0.9f, 0f, 0.58f, 0.60f, 0.64f, 0.20f);
             }
         }
         if (thrownCanT > 0) {
@@ -3408,10 +3545,9 @@ public final class GameView extends GLSurfaceView implements GLSurfaceView.Rende
                     (float) (t * 7), 1.2f, 0.75f, 0.78f, 0.82f, 0.3f);
         }
         if (currentTask == Logic.TaskType.SHED_KEY && !hasShedKey && !shedOpened) {
-            float bobY = 0.68f + (float) Math.sin(t * 2.4) * 0.05f;
-            addBox(dyn, new House.RBox(House.SHED_KEY_SPOT.x, bobY,
-                    House.SHED_KEY_SPOT.z, 0.26f, 0.08f, 0.08f,
-                    0.85f, 0.65f, 0.25f, 0.55f));
+            addBox(dyn, new House.RBox(House.SHED_KEY_SPOT.x,
+                    House.SHED_KEY_SPOT.y, House.SHED_KEY_SPOT.z,
+                    0.26f, 0.07f, 0.08f, 0.72f, 0.55f, 0.20f, 0.28f));
         }
         // Luz NO objeto procurado (0.5.0): halo pequeno pulsante ao redor
         // dele + luz local no shader (uObjective). Sem coluna atravessando
